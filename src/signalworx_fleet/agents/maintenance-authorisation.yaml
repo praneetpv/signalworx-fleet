@@ -16,6 +16,7 @@ instructions: |
 glossary:
   Odometer: Distance the vehicle has travelled, in kilometres
 knowledge: [fleet-policies]
+accepts: [quote_id]
 tools: [fleet.get_quote, fleet.get_vehicle_history, fleet.authorise_repair, state.get]
 policies:
   - tool: fleet.authorise_repair

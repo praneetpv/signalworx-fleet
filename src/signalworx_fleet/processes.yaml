@@ -1,0 +1,8 @@
+# The order is fixed here, so no model can skip a step.
+processes:
+  - name: breakdown-close-out
+    starts_on: workshop.repair.completed
+    case: breakdown
+    steps:
+      - {agent: replacement-vehicle, input: The repair is complete. End the replacement hire.}
+      - {agent: communications, input: Confirm to the customer that the vehicle is ready.}

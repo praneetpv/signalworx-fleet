@@ -29,3 +29,12 @@ pytest
 ```
 
 The first command installs the tested framework version. Skip it if you already work on a local copy.
+
+## Vehicle breakdown (version 1.1)
+
+A `vehicle.fault.reported` event opens one case per vehicle. `breakdown-lead` asks `triage`
+(books roadside help without waiting), `replacement-vehicle` (a hire over 500 waits for
+`fleet-approver`) and `communications` (a message that promises money or a date always waits).
+`workshop.repair.completed` runs the fixed `breakdown-close-out` process. Roadside, hire and
+messaging are stand-ins until real providers are connected; the offline stubs are scripts, not
+models.

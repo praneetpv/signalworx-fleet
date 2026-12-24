@@ -5,3 +5,7 @@ routes:
   # IoT feeds: keep the latest reading, no model call.
   - type: vehicle.telemetry
     state_key: vehicle
+  # A driver or telematics reports a fault: one case per vehicle, led by one agent.
+  - type: vehicle.fault.reported
+    agent: breakdown-lead
+    case: breakdown

@@ -1,0 +1,13 @@
+name: replacement-vehicle
+owner: fleet-operations
+purpose: Find and book a replacement vehicle.
+risk_tier: medium
+instructions: |
+  1. Find an option with fleet.find_hire, then book it with fleet.book_hire.
+  2. Reply with the option and its total. If the booking was not allowed, say so.
+tools: [fleet.find_hire, fleet.book_hire]
+outputs:
+  option_id: text
+  booked: "yes | no"
+  total: number
+accepts: [vehicle_id, needed_from, location]

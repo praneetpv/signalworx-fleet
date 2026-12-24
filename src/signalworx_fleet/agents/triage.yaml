@@ -1,0 +1,14 @@
+name: triage
+owner: fleet-operations
+purpose: Judge the danger of a fault and book roadside help.
+risk_tier: high
+instructions: |
+  1. Book roadside help with fleet.book_roadside when the vehicle cannot move.
+  2. Reply whether anyone is in danger, whether the vehicle can move, and the action taken.
+     If in doubt, say it cannot move.
+tools: [fleet.book_roadside]
+outputs:
+  danger: "yes | no"
+  can_move: "yes | no"
+  action: text
+accepts: [vehicle_id, report]

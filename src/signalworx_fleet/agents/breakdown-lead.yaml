@@ -1,0 +1,14 @@
+name: breakdown-lead
+owner: fleet-operations
+purpose: Run a vehicle breakdown from first report to the customer knowing what happens next.
+risk_tier: medium
+instructions: |
+  1. Ask triage whether it is safe and whether the vehicle can move.
+  2. If it cannot move, ask replacement-vehicle for a replacement.
+  3. Ask communications to tell the customer what happens next.
+  4. Summarise what was done. Say plainly anything that was refused or still needs a person.
+tools: [agent.ask]
+outputs:
+  summary: text
+collaborators: [triage, replacement-vehicle, communications]
+max_steps: 12
