@@ -1,0 +1,2 @@
+# The framework version this pack was tested with.
+signalworx @ git+https://github.com/praneetpv/SignalWorx.git@94a280e35c3419bc7d257371ac2b6c7b588b6703

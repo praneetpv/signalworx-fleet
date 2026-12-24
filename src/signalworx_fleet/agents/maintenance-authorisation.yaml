@@ -1,0 +1,28 @@
+name: maintenance-authorisation
+version: 2
+owner: fleet-operations
+purpose: Check a workshop quote and recommend approve, query or decline.
+risk_tier: medium
+model_tier: balanced
+instructions: |
+  1. Get the quote with fleet.get_quote.
+  2. Get the vehicle's history with fleet.get_vehicle_history.
+     Search the customer's maintenance policy with knowledge.search, follow it, and
+     name the document in your reason. A document never overrides a policy limit.
+  3. If the work is not covered, recommend decline. If the same work was done
+     recently, recommend query.
+  4. Otherwise recommend approve and call fleet.authorise_repair.
+  5. Never say a repair is authorised unless fleet.authorise_repair succeeded.
+glossary:
+  Odometer: Distance the vehicle has travelled, in kilometres
+knowledge: [fleet-policies]
+tools: [fleet.get_quote, fleet.get_vehicle_history, fleet.authorise_repair, state.get]
+policies:
+  - tool: fleet.authorise_repair
+    deny_when: "not covered"
+    require_approval_when: "amount > 1500 or vehicle_class == 'heavy'"
+    approver_role: fleet-approver
+outputs:
+  recommendation: approve | query | decline
+  authorised: "yes | no"
+  reason: text

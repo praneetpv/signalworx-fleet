@@ -1,0 +1,7 @@
+routes:
+  # A workshop app submits a quote: the agent reviews it.
+  - type: workshop.quote.submitted
+    agent: maintenance-authorisation
+  # IoT feeds: keep the latest reading, no model call.
+  - type: vehicle.telemetry
+    state_key: vehicle

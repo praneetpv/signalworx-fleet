@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "signalworx-fleet"
+version = "1.0.0"
+description = "Fleet leasing and management: maintenance authorisation."
+requires-python = ">=3.11"
+dependencies = ["signalworx>=0.2,<0.3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.8"]
+
+[project.entry-points."signalworx.packs"]
+fleet = "signalworx_fleet"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+signalworx_fleet = ["*.yaml", "agents/*.yaml", "samples/*"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
