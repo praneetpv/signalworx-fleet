@@ -58,6 +58,11 @@ class Reservation(BaseModel):
     from_date: str = Field(description="The first day the bay is wanted, as YYYY-MM-DD")
 
 
+class CustomerMessage(BaseModel):
+    vehicle_id: str
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class EventKey(BaseModel):
     key: str = Field(max_length=200)
 
@@ -291,16 +296,17 @@ def create_app(settings: dict | None = None) -> FastAPI:
         return once(idempotency_key, act)
 
     @app.post("/api/yard/reservations", dependencies=guarded, operation_id="reserve_slot",
-              summary="Reserve the next slot for a vehicle when no bay is free")
+              summary="Reserve a slot when no bay is free, or move a waiting vehicle to a new date")
     def reserve_slot(body: Reservation, idempotency_key: str = Header(default="")):
         def act():
             quote = ready_for_the_yard(body.quote_id)
             yard = book.yard()
-            if body.quote_id in book.bookings:
-                return {"quote_id": body.quote_id, **book.bookings[body.quote_id]}
-            if yard["earliest_slot"] == date.today().isoformat():
+            booking = book.bookings.get(body.quote_id)
+            if booking and booking["status"] != "waiting":
+                return {"quote_id": body.quote_id, **booking}
+            if not booking and yard["earliest_slot"] == date.today().isoformat():
                 raise HTTPException(409, "a bay is free today: book it instead")
-            if body.from_date < yard["earliest_slot"]:
+            if not booking and body.from_date < yard["earliest_slot"]:
                 raise HTTPException(409, f"the earliest slot is {yard['earliest_slot']}")
             book.bookings[body.quote_id] = {"vehicle_id": quote["vehicle_id"], "status": "waiting",
                                             "from": body.from_date}
@@ -409,6 +415,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
         else:
             quote["insurance"] = "declined"
             book.note("InsureCo", f"Declined the claim for {quote_id}")
+            emit("insurance.claim.declined", quote_id,
+                 {"quote_id": quote_id, "reason": "The assessor found the damage is wear and tear, not covered."})
         return {"claim": quote["insurance"]}
 
     @app.post("/ui/yard/{quote_id}/arrived", dependencies=shown)
@@ -436,6 +444,45 @@ def create_app(settings: dict | None = None) -> FastAPI:
         if following:
             emit("yard.bay.freed", following, {"quote_id": following, "freed_by": booking["vehicle_id"]})
         return booking
+
+    @app.post("/ui/yard/{quote_id}/delayed", dependencies=shown)
+    def delayed(quote_id: str):
+        with book.lock:
+            booking = book.bookings.get(quote_id)
+            if not booking or booking["status"] != "in yard":
+                raise HTTPException(409, "that vehicle is not in the yard")
+            booking["until"] = (date.fromisoformat(booking["until"]) + timedelta(days=REPAIR_DAYS)).isoformat()
+            book.note("Yard", f"{booking['vehicle_id']} needs longer: parts are late, now until {booking['until']}")
+        emit("yard.repair.delayed", quote_id, {"quote_id": quote_id, "vehicle_id": booking["vehicle_id"],
+                                               "reason": "Parts are late.", "now_until": booking["until"]})
+        return booking
+
+    @app.post("/ui/quotes/{quote_id}/report", dependencies=shown)
+    def report_attached(quote_id: str):
+        """The workshop answers a query by attaching the diagnosis report and quoting again."""
+        quote = quote_of(quote_id)
+        if quote["status"] != "sent back":
+            raise HTTPException(409, "that quote has not been sent back")
+        notes = quote["notes"]
+        quote["notes"] = f"{notes} Fault diagnosis report attached: clutch plate worn through."
+        try:
+            out = publish("workshop.quote.submitted", quote_id, {"quote_id": quote_id})
+        except HTTPException:
+            quote["notes"] = notes
+            raise
+        quote.update(status="with SignalWorx", reason="")
+        return out
+
+    @app.post("/ui/customer-message", dependencies=shown)
+    def customer_writes(body: CustomerMessage):
+        """A customer or driver writes in, in their own words."""
+        vehicle = vehicle_of(body.vehicle_id)
+        current = next((k for k, q in book.quotes.items()
+                        if q["vehicle_id"] == body.vehicle_id and q["status"] != "not submitted"), "")
+        out = publish("customer.message.received", current or body.vehicle_id, {
+            "vehicle_id": body.vehicle_id, "quote_id": current, "from": vehicle["customer"], "text": body.text})
+        book.note(vehicle["customer"], f"Wrote about {body.vehicle_id}: {body.text}")
+        return out
 
     @app.post("/ui/breakdown/{vehicle_id}", dependencies=shown)
     def breakdown(vehicle_id: str):

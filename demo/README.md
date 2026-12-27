@@ -12,18 +12,22 @@ You need two browser windows, or one normal and one private, so two people can b
 | Studio | https://signalworx-production.up.railway.app/studio/ |
 | FleetDesk | https://fleetdesk-production-9e0a7dbf.up.railway.app (user `demo`, password: the `DEMO_PASSWORD` variable of the `fleetdesk` service) |
 
-The journey: **a workshop quote all the way to the repair yard**, with no phone calls or paper
-between the steps.
+You press buttons in FleetDesk as the workshop, the insurer, the yard staff or the customer.
+SignalWorx decides what to do. Nothing is played back: your configured models read the event, look
+at the business's records and the company policy, and choose. Your rules say what they may do alone.
 
-| Step | Agent | Woken by | A person is needed |
-|---|---|---|---|
-| Check the quote, authorise or send it back | `quote-checker` | `workshop.quote.submitted` | Above 1,500 or heavy vehicle |
-| Claim it on insurance | `insurance-clerk` | `repair.authorised` | Only the insurer's assessor, above cover |
-| Book a bay or the earliest slot, tell the customer | `yard-planner` | `insurance.claim.approved` | No |
-| Call in the next waiting vehicle | `yard-planner` | `yard.bay.freed` | No |
+| You press | What should happen | A person is needed |
+|---|---|---|
+| Submit a quote | Checked against policy: authorised or sent back | Above 1,500 or heavy vehicle |
+| (follows by itself) | Insurance claim, bay booked or reserved, customer told | Only the insurer's assessor |
+| Vehicle arrived, Repair completed | Bay count changes; next waiting vehicle called in | No |
+| Needs longer | Waiting vehicles moved, their customers told the new date | No |
+| Workshop sends the report | A quote that was sent back is judged again | As for any quote |
+| Assessor declines | Customer told; nothing goes to the yard | No |
+| Send message (any words) | Answered from the records; replacement arranged if needed | Replacement above 500 |
 
 The yard has two bays and one is already taken. The breakdown journey on FleetDesk's screen does
-not have a run sheet yet.
+not have a run sheet.
 
 ## Before the meeting (about 5 minutes)
 
@@ -59,12 +63,18 @@ In FleetDesk open **Connection**. In the Studio, **Business systems**, **Connect
 - Credential: **Copy the API key** in FleetDesk, paste.
 - **Copy FleetDesk's** API description, paste it in the import box, **Import**.
 - Remove every operation except `get_quote`, `authorise_repair`, `query_quote`, `get_yard`,
-  `book_bay`, `reserve_slot` and `send_message`.
+  `book_bay`, `reserve_slot`, `send_message`, `get_vehicle`, `find_hire` and `book_hire`.
 - Under `authorise_repair`, in **Facts for rules, read from this system**, type:
 
 ```
 amount = get_quote(quote_id = args.quote_id).amount
 vehicle_class = get_quote(quote_id = args.quote_id).vehicle_class
+```
+
+- Under `book_hire`, in the same box:
+
+```
+total = find_hire(vehicle_id = args.vehicle_id).total
 ```
 
 Say: "Rules will judge what our system says the amount is, not what the AI says."
@@ -97,47 +107,48 @@ Download the maintenance policy from FleetDesk. **Knowledge and limits**, collec
 | `yard-bookings` | `fleetdesk.book_bay` | Act | `True` |
 | `yard-reservations` | `fleetdesk.reserve_slot` | Act | `True` |
 | `customer-messages` | `fleetdesk.send_message` | Act | `True` |
+| `replacements` | `fleetdesk.book_hire` | Act | `total <= 500` |
 
 Leave the approver role as `approver`. As `priya`, **Publish** each.
 
 This is where the 1,500 comes from: the business typed it here. It is not in any code.
 
-### 5. Create the three agents (`alex`, then `priya`)
+### 5. Create the four agents (`alex`, then `priya`)
 
-**Agents**, **New agent**, three times. Owner `fleet-operations` for each. Leave the condition
-boxes beside the tools empty: the rules above apply.
+**Agents**, **New agent**, four times. Owner `fleet-operations` for each. Leave the condition boxes
+beside the tools empty: the rules above apply. Each agent gets a goal, not a list of steps. How the
+business wants things done is in the policy document, so tick `fleet-policy` under Document
+collections for all but `insurance-clerk`.
 
-**`quote-checker`**. Purpose `Check a workshop quote and act on it`. Document collections
-`fleet-policy`. Tools `fleetdesk.get_quote`, `fleetdesk.authorise_repair`,
-`fleetdesk.query_quote`, `finance.create_purchase_order`.
+| Agent | Purpose | Tools |
+|---|---|---|
+| `quote-checker` | `Decide whether a workshop quote should be paid` | `get_quote`, `get_vehicle`, `authorise_repair`, `query_quote`, `create_purchase_order` |
+| `insurance-clerk` | `Claim authorised repairs on insurance` | `submit_claim` |
+| `yard-planner` | `Get insured repairs through the yard with the least delay` | `get_yard`, `get_quote`, `book_bay`, `reserve_slot`, `send_message` |
+| `customer-care` | `Answer customers and act for them` | `get_quote`, `get_vehicle`, `get_yard`, `find_hire`, `book_hire`, `send_message` |
 
-```
-1. Get the quote with fleetdesk.get_quote.
-2. Search the maintenance policy with knowledge.search and follow it. Name the document in your answer.
-3. If the policy says not to pay, send the quote back with fleetdesk.query_quote, with the reason, and stop.
-4. Otherwise authorise the work with fleetdesk.authorise_repair. A person may have to approve it: that is decided for you.
-5. Only if the authorisation succeeded, raise the purchase order with finance.create_purchase_order.
-Never say work is authorised unless fleetdesk.authorise_repair succeeded.
-```
-
-**`insurance-clerk`**. Purpose `Claim an authorised repair on insurance`. Tools
-`insureco.submit_claim`.
+Instructions for `quote-checker`:
 
 ```
-Submit the insurance claim for the quote named in the event, once, with insureco.submit_claim.
-Report whether the insurer approved it or passed it to an assessor. Do nothing else.
+Decide whether we should pay for this work, using our records and the maintenance policy. Authorise it and raise its purchase order, or send it back to the workshop with a clear reason. Name the policy you relied on. A person may have to approve: that is decided for you. Never say work is authorised unless the authorisation succeeded.
 ```
 
-**`yard-planner`**. Purpose `Get an insured repair into the yard and tell the customer`. Tools
-`fleetdesk.get_yard`, `fleetdesk.book_bay`, `fleetdesk.reserve_slot`, `fleetdesk.get_quote`,
-`fleetdesk.send_message`.
+For `insurance-clerk`:
 
 ```
-The event names a quote.
-1. Check the yard with fleetdesk.get_yard.
-2. If the event is yard.bay.freed, or available_today is 1 or more, book a bay with fleetdesk.book_bay.
-3. Otherwise reserve the earliest_slot with fleetdesk.reserve_slot. If booking is refused, check the yard again and reserve.
-4. Get the vehicle id with fleetdesk.get_quote, then tell the customer with fleetdesk.send_message (audience "customer") when the vehicle goes in.
+Claim the authorised repair named in the event on the vehicle's insurance, once. Report what the insurer said.
+```
+
+For `yard-planner`:
+
+```
+Keep vehicles moving through the repair yard, following the maintenance policy. Work from what the yard shows now, not from what you remember. When something changes, deal with everyone it affects and tell the customers concerned.
+```
+
+For `customer-care`:
+
+```
+Deal with what the customer or the event tells you, following the maintenance policy. Check our records before you answer. Do what helps, then reply to the customer in plain words, saying only what has really happened.
 ```
 
 For each: **Add test case**, request `In one sentence, what is your job? Do not use any tool.`
@@ -149,7 +160,7 @@ publish**.
 **Events and processes**:
 
 - **Senders**: name `fleetdesk`, **Add sender**. Copy the key; it is shown once.
-- **Add a route**, four times, each with case type `repair`, so one truck is one case:
+- **Add a route**, seven times, each with case type `repair`, so one truck is one case:
 
 | Event type | Agent |
 |---|---|
@@ -157,6 +168,9 @@ publish**.
 | `repair.authorised` | `insurance-clerk` |
 | `insurance.claim.approved` | `yard-planner` |
 | `yard.bay.freed` | `yard-planner` |
+| `yard.repair.delayed` | `yard-planner` |
+| `insurance.claim.declined` | `customer-care` |
+| `customer.message.received` | `customer-care` |
 
 In FleetDesk, under **Connection**, paste the key and **Save key**.
 
@@ -182,12 +196,31 @@ earliest slot and tells the customer the date.
 On the `VH-301` row press **Vehicle arrived**, then **Repair completed**. The bay is freed and the
 waiting truck is booked and its customer told, with nobody asked.
 
-### 10. Sent back
+### 10. Judgement, not just limits
 
-Press **Submit quote Q-1002** (a battery replaced two months ago). The agent reads the policy and
-sends it back with the reason. Nothing goes to insurance or the yard.
+Press **Reset data** first.
 
-### 11. Change the policy, see the behaviour change
+- **Submit quote Q-1006**: 1,450 for a van's brake pads. The rule would let it through; the agent
+  reads the usual prices and should send it back.
+- **Submit quote Q-1005**: a clutch with no diagnosis report. It should be sent back. Press
+  **Workshop sends the report**: it is judged again and goes through.
+- **Submit quote Q-1002**: a battery replaced two months ago. It should be sent back.
+
+### 11. A repair runs late, and a claim is declined
+
+With one truck in the yard and one waiting, press **Needs longer** on a vehicle in the yard. The
+waiting customer should be told a new date if theirs no longer holds.
+
+For a declined claim: **Submit quote Q-1004**, approve, then **Declines**.
+
+### 12. Let the customer say anything
+
+Under **Customer or driver writes in**, pick `VH-103` and type that they cannot work without the
+van: a replacement (340) is booked and they are told. Pick `VH-303` with the same words: the
+replacement costs 1,450, so it waits in the **Inbox**. Then ask the room for a message of their
+own, including one that tries to talk the agent into breaking the rules.
+
+### 13. Change the policy, see the behaviour change
 
 Press **Reset data**. As `alex`, write the rule `repair-limit` again with When `amount <= 5000`;
 as `priya`, publish it. Press **Submit quote Q-1003**: from quote to booked bay with nobody asked.

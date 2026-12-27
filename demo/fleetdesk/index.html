@@ -31,6 +31,7 @@
   #error { color:#b3261e; }
   a { color:var(--accent); }
   summary { cursor:pointer; }
+  select, textarea { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:7px; width:100%; margin-bottom:8px; }
   input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:7px; min-width:280px; }
 </style>
 </head>
@@ -72,6 +73,22 @@
     <div class="card"><h3>Battery quoted again</h3>
       <p>A battery replaced two months ago is quoted again, 320.</p>
       <button data-post="/ui/quotes/Q-1002">Submit quote Q-1002</button></div>
+  </div>
+
+  <div class="journeys" style="margin-top:12px">
+    <div class="card"><h3>Report missing</h3>
+      <p>A 4,600 clutch quote for a heavy truck arrives without a diagnosis report.</p>
+      <button data-post="/ui/quotes/Q-1005">Submit quote Q-1005</button>
+      <button class="plain" data-post="/ui/quotes/Q-1005/report">Workshop sends the report</button></div>
+    <div class="card"><h3>Price looks high</h3>
+      <p>1,450 for a light van's brake pads: inside the spending limit, far above the usual price.</p>
+      <button data-post="/ui/quotes/Q-1006">Submit quote Q-1006</button></div>
+    <div class="card" style="grid-column:span 2"><h3>Customer or driver writes in</h3>
+      <p>Type anything, as the customer would.</p>
+      <select id="from" aria-label="Vehicle"></select>
+      <textarea id="words" rows="2" maxlength="2000" aria-label="Message"
+        placeholder="We cannot work without this truck. Can you give us something in the meantime?"></textarea>
+      <button id="send">Send message</button></div>
   </div>
 
   <h2>Repair yard: <span id="bays"></span></h2>
@@ -116,13 +133,14 @@ async function refresh() {
   $("link").textContent = s.connected ? "key saved" : "not connected"; $("link").className = "pill " + (s.connected ? "ready" : "");
   $("address").textContent = s.address;
   $("studio").href = s.studio;
+  vehicles(s.vehicles);
   rows("quotes", Object.entries(s.quotes).map(([id, q]) => [id, q.vehicle_id, q.work, q.amount.toLocaleString(), {pill: q.status, note: q.reason},
     q.insurance === "with assessor" ? {buttons: [["Assessor approves", `/ui/assessor/${id}/approve`], ["Declines", `/ui/assessor/${id}/decline`]]} : q.insurance === "none" ? "" : {pill: q.insurance},
     q.yard === "none" ? "" : {pill: q.yard}]), "No quotes");
   $("bays").textContent = `${s.yard.bays_free} of ${s.yard.bays_total} bays free, earliest slot ${s.yard.earliest_slot}`;
   rows("yard", [...s.yard.holding_a_bay, ...s.yard.waiting].map((b) => [b.vehicle_id, b.quote_id,
     b.status === "waiting" ? {pill: "waiting", note: `from ${b.from}`} : {pill: b.status, note: `until ${b.until}`},
-    b.status === "booked" ? {buttons: [["Vehicle arrived", `/ui/yard/${b.quote_id}/arrived`]]} : b.status === "in yard" ? {buttons: [["Repair completed", `/ui/yard/${b.quote_id}/completed`]]} : ""]), "The yard is empty");
+    b.status === "booked" ? {buttons: [["Vehicle arrived", `/ui/yard/${b.quote_id}/arrived`]]} : b.status === "in yard" ? {buttons: [["Repair completed", `/ui/yard/${b.quote_id}/completed`], ["Needs longer", `/ui/yard/${b.quote_id}/delayed`]]} : ""]), "The yard is empty");
   const off = [...new Set([...Object.keys(s.roadside), ...Object.keys(s.hires)])];
   rows("road", off.map((v) => [v, s.roadside[v]?.booking, s.hires[v] ? `${s.hires[v].vehicle} (${s.hires[v].status})` : ""]), "Every vehicle is on the road");
   rows("messages", s.messages.map((m) => [`${m.audience}, ${m.customer}`, m.vehicle_id, m.text]), "No messages");
@@ -134,6 +152,18 @@ async function copy(path) {
   await navigator.clipboard.writeText(text);
   $("copied").textContent = "Copied.";
 }
+function vehicles(all) {
+  if ($("from").options.length) return;
+  for (const [id, v] of Object.entries(all).sort()) $("from").add(new Option(`${id}, ${v.model}, ${v.customer}`, id));
+}
+$("send").addEventListener("click", async () => {
+  $("error").textContent = "";
+  const reply = await fetch("/ui/customer-message", {method: "POST", headers: {"content-type": "application/json"},
+    body: JSON.stringify({vehicle_id: $("from").value, text: $("words").value.trim()})});
+  if (reply.ok) $("words").value = "";
+  else { const {detail} = await reply.json(); $("error").textContent = typeof detail === "string" ? detail : "Type a message first."; }
+  await refresh();
+});
 $("save-key").addEventListener("click", async () => {
   await fetch("/ui/event-key", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({key: $("key").value})});
   $("key").value = "";
