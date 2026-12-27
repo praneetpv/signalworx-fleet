@@ -268,7 +268,7 @@ it from FleetDesk under **Connection**, edit it, and load it under the same file
 | The repair history, such as doubling every `repair_days` | **Data**, `repair-history`, **Load a new version** | **Trained models**, train again; `priya` publishes | Predicted days, and who is asked |
 
 A limit is enforced by a published rule, not by the file, so that no upload alone can widen what the
-AI may do. A sentence taken out of a policy does not remove its rule: retire or change the rule.
+AI may do. A sentence taken out of a policy does not remove its rule: withdraw or change the rule.
 
 ## Worth knowing
 
