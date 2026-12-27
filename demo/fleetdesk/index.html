@@ -50,7 +50,8 @@
     <p>Sign-in: bearer token. <button class="plain" data-copy="/ui/api-key">Copy the API key</button></p>
     <p>API descriptions (OpenAPI):
       <button class="plain" data-copy="/ui/openapi/fleetdesk">Copy FleetDesk's</button>
-      <button class="plain" data-copy="/ui/openapi/financehub">Copy FinanceHub's</button></p>
+      <button class="plain" data-copy="/ui/openapi/financehub">Copy FinanceHub's</button>
+      <button class="plain" data-copy="/ui/openapi/insureco">Copy InsureCo's</button></p>
     <p>Company document: <a href="/ui/policy" download="maintenance-policy.md">Download the maintenance policy</a></p>
     <p>To report events, FleetDesk needs a sender's key from SignalWorx (Events and processes):
       <input id="key" type="password" autocomplete="off" aria-label="Sender's key" placeholder="paste the key">
@@ -65,21 +66,31 @@
     <div class="card"><h3>Van repair quoted</h3>
       <p>A workshop quotes 480 for a light van's brake pads.</p>
       <button data-post="/ui/quotes/Q-1001">Submit quote Q-1001</button></div>
+    <div class="card"><h3>Gearbox repair quoted</h3>
+      <p>9,800 for a prime mover's gearbox: above what the insurer approves by itself.</p>
+      <button data-post="/ui/quotes/Q-1004">Submit quote Q-1004</button></div>
     <div class="card"><h3>Battery quoted again</h3>
       <p>A battery replaced two months ago is quoted again, 320.</p>
       <button data-post="/ui/quotes/Q-1002">Submit quote Q-1002</button></div>
-    <div class="card"><h3>Breakdown</h3>
-      <p>A truck stops on the motorway; later its repair is completed.</p>
-      <button data-post="/ui/breakdown/VH-301">Report breakdown</button>
-      <button class="plain" data-post="/ui/repaired/VH-301">Repair completed</button></div>
   </div>
 
+  <h2>Repair yard: <span id="bays"></span></h2>
+  <table><thead><tr><th>Vehicle</th><th>Quote</th><th>Bay</th><th>Yard staff</th></tr></thead><tbody id="yard"></tbody></table>
+
+  <h2>Workshop quotes</h2>
+  <table><thead><tr><th>Quote</th><th>Vehicle</th><th>Work</th><th>Amount</th><th>Authorisation</th><th>Insurance (InsureCo)</th><th>Yard</th></tr></thead><tbody id="quotes"></tbody></table>
+
   <div class="two">
-    <div><h2>Workshop quotes</h2><table><thead><tr><th>Quote</th><th>Vehicle</th><th>Work</th><th>Amount</th><th>Status</th></tr></thead><tbody id="quotes"></tbody></table></div>
-    <div><h2>Vehicles off the road</h2><table><thead><tr><th>Vehicle</th><th>Roadside</th><th>Replacement</th></tr></thead><tbody id="road"></tbody></table></div>
     <div><h2>Messages sent</h2><table><thead><tr><th>To</th><th>Vehicle</th><th>Message</th></tr></thead><tbody id="messages"></tbody></table></div>
     <div><h2>FinanceHub (second application)</h2><table><thead><tr><th>Number</th><th>For</th><th>Amount</th></tr></thead><tbody id="finance"></tbody></table></div>
   </div>
+
+  <details>
+    <summary>Breakdown (a separate journey)</summary>
+    <p><button data-post="/ui/breakdown/VH-301">Report breakdown</button>
+      <button class="plain" data-post="/ui/repaired/VH-301">Repair completed</button></p>
+    <table><thead><tr><th>Vehicle</th><th>Roadside</th><th>Replacement</th></tr></thead><tbody id="road"></tbody></table>
+  </details>
   <h2>Activity</h2>
   <table><thead><tr><th>Time</th><th>From</th><th>What happened</th></tr></thead><tbody id="activity"></tbody></table>
 </main>
@@ -92,7 +103,8 @@ function rows(id, list, empty) {
     const tr = document.createElement("tr");
     for (const cell of cells) {
       const td = document.createElement("td");
-      if (cell && cell.pill) { const s = document.createElement("span"); s.className = "pill " + cell.pill.split(" ")[0]; s.textContent = cell.pill; td.append(s); if (cell.note) td.append(" " + cell.note); }
+      if (cell && cell.buttons) { for (const [label, path] of cell.buttons) { const b = document.createElement("button"); b.textContent = label; b.dataset.post = path; td.append(b); } }
+      else if (cell && cell.pill) { const s = document.createElement("span"); s.className = "pill " + cell.pill.split(" ")[0]; s.textContent = cell.pill; td.append(s); if (cell.note) td.append(" " + cell.note); }
       else td.textContent = cell ?? "";
       tr.append(td);
     }
@@ -104,7 +116,13 @@ async function refresh() {
   $("link").textContent = s.connected ? "key saved" : "not connected"; $("link").className = "pill " + (s.connected ? "ready" : "");
   $("address").textContent = s.address;
   $("studio").href = s.studio;
-  rows("quotes", Object.entries(s.quotes).map(([id, q]) => [id, q.vehicle_id, q.work, q.amount.toLocaleString(), {pill: q.status, note: q.reason}]), "No quotes");
+  rows("quotes", Object.entries(s.quotes).map(([id, q]) => [id, q.vehicle_id, q.work, q.amount.toLocaleString(), {pill: q.status, note: q.reason},
+    q.insurance === "with assessor" ? {buttons: [["Assessor approves", `/ui/assessor/${id}/approve`], ["Declines", `/ui/assessor/${id}/decline`]]} : q.insurance === "none" ? "" : {pill: q.insurance},
+    q.yard === "none" ? "" : {pill: q.yard}]), "No quotes");
+  $("bays").textContent = `${s.yard.bays_free} of ${s.yard.bays_total} bays free, earliest slot ${s.yard.earliest_slot}`;
+  rows("yard", [...s.yard.holding_a_bay, ...s.yard.waiting].map((b) => [b.vehicle_id, b.quote_id,
+    b.status === "waiting" ? {pill: "waiting", note: `from ${b.from}`} : {pill: b.status, note: `until ${b.until}`},
+    b.status === "booked" ? {buttons: [["Vehicle arrived", `/ui/yard/${b.quote_id}/arrived`]]} : b.status === "in yard" ? {buttons: [["Repair completed", `/ui/yard/${b.quote_id}/completed`]]} : ""]), "The yard is empty");
   const off = [...new Set([...Object.keys(s.roadside), ...Object.keys(s.hires)])];
   rows("road", off.map((v) => [v, s.roadside[v]?.booking, s.hires[v] ? `${s.hires[v].vehicle} (${s.hires[v].status})` : ""]), "Every vehicle is on the road");
   rows("messages", s.messages.map((m) => [`${m.audience}, ${m.customer}`, m.vehicle_id, m.text]), "No messages");

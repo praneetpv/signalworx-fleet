@@ -1,4 +1,4 @@
-"""The truck repair journey with FleetDesk and SignalWorx as two real servers on this machine.
+"""A repair from quote to repair yard with FleetDesk and SignalWorx as two real servers on this machine.
 
 Everything in SignalWorx is configured here through the same calls the Studio's screens make, with
 the values in the run sheet (README.md). FleetDesk configures nothing. The language model is
@@ -61,11 +61,46 @@ def _quote_checker(said, results):
     if not results:
         return "fleetdesk.get_quote", {"quote_id": quote_id}
     quote = results[0]["data"]
+    if quote_id == "Q-1002":  # the policy: a battery this recent is under warranty
+        if len(results) == 1:
+            return "fleetdesk.query_quote", {"quote_id": quote_id, "reason": "Under the supplier warranty"}
+        return _done(answer="sent back")
     if len(results) == 1:
         return "fleetdesk.authorise_repair", {"quote_id": quote_id}
     if len(results) == 2 and results[1].get("status") == "success":
         return "finance.create_purchase_order", {"quote_id": quote_id, "amount": quote["amount"]}
     return "submit_result", {"answer": "done"}
+
+
+def _insurance_clerk(said, results):
+    quote_id = re.search(r"Q-\d+", said)
+    if not quote_id:
+        return _done(answer="no quote")
+    if not results:
+        return "insureco.submit_claim", {"quote_id": quote_id.group(0)}
+    return _done(answer="claimed")
+
+
+def _yard_planner(said, results):
+    quote_id = re.search(r"Q-\d+", said)
+    if not quote_id:
+        return _done(answer="no quote")
+    quote_id = quote_id.group(0)
+    if not results:
+        return "fleetdesk.get_yard", {}
+    if len(results) == 1:
+        yard = results[0]["data"]
+        if "yard.bay.freed" in said or yard["available_today"] >= 1:
+            return "fleetdesk.book_bay", {"quote_id": quote_id}
+        return "fleetdesk.reserve_slot", {"quote_id": quote_id, "from_date": yard["earliest_slot"]}
+    if len(results) == 2:
+        return "fleetdesk.get_quote", {"quote_id": quote_id}
+    if len(results) == 3:
+        booked = results[1]["data"]
+        when = "today" if booked["status"] == "booked" else f"on {booked['from']}"
+        return "fleetdesk.send_message", {"vehicle_id": results[2]["data"]["vehicle_id"], "audience": "customer",
+                                          "text": f"Your vehicle goes into the repair yard {when}."}
+    return _done(answer="planned")
 
 
 def _port():
@@ -113,6 +148,8 @@ def demo(tmp_path_factory):
         data_keys=Fernet.generate_key().decode(), public_url=platform_url, installed_packs=False))
     service = platform.state.service
     service.gateway.stubs["quote-checker"] = Script(_quote_checker)
+    service.gateway.stubs["insurance-clerk"] = Script(_insurance_clerk)
+    service.gateway.stubs["yard-planner"] = Script(_yard_planner)
     # A new organisation: two people, and nothing configured.
     service.customers.add("acme-fleet", "Acme Fleet", by="test")
     for name, extra in {"builder": [], "checker": ["publisher", "connector-publisher", "rule-publisher",
@@ -132,14 +169,46 @@ def rule(builder, checker, when):
     checker("POST", "/v1/rules/repair-limit/publish", json={"version": saved["version"]})
 
 
+def publish_rule(builder, checker, name, tool):
+    saved = builder("PUT", f"/v1/rules/{name}",
+                    json={"tool": tool, "when": "True", "level": "act", "approver_role": "approver"})
+    checker("POST", f"/v1/rules/{name}/publish", json={"version": saved["version"]})
+
+
+def agent(builder, checker, name, purpose, instructions, tools, **more):
+    builder("PUT", f"/v1/studio/agents/{name}", json={
+        "name": name, "owner": "fleet-operations", "purpose": purpose, "risk_tier": "medium",
+        "instructions": instructions, "tools": tools, "tests": [{"input": "What is your job?"}], **more})
+    outcome = builder("POST", f"/v1/studio/agents/{name}/tests")
+    assert outcome["passed"], outcome
+    builder("POST", f"/v1/studio/agents/{name}/submit")
+    checker("POST", f"/v1/studio/agents/{name}/review", json={"approve": True})
+
+
+SYSTEMS = {
+    "fleetdesk": ("fleetdesk", ("get_quote", "authorise_repair", "query_quote", "get_yard", "book_bay",
+                                "reserve_slot", "send_message")),
+    "finance": ("financehub", ("create_purchase_order",)),
+    "insureco": ("insureco", ("submit_claim",)),
+}
+RULES = {
+    "send-backs": "fleetdesk.query_quote", "purchase-orders": "finance.create_purchase_order",
+    "insurance-claims": "insureco.submit_claim",
+    "yard-bookings": "fleetdesk.book_bay", "yard-reservations": "fleetdesk.reserve_slot",
+    "customer-messages": "fleetdesk.send_message",
+}
+ROUTES = {"workshop.quote.submitted": "quote-checker", "repair.authorised": "insurance-clerk",
+          "insurance.claim.approved": "yard-planner", "yard.bay.freed": "yard-planner"}
+
+
 def configure(screen, builder, checker, desk_url):
     """What the presenter does in the Studio."""
     key = screen.get("/ui/api-key").text
-    for name, system, keep in (("fleetdesk", "fleetdesk", ("get_quote", "authorise_repair")),
-                               ("finance", "financehub", ("create_purchase_order",))):
+    for name, (system, keep) in SYSTEMS.items():
         document = screen.get(f"/ui/openapi/{system}").text
         found = builder("POST", "/v1/connectors-import", json={"text": document})
         operations = [o for o in found if o["name"] in keep]
+        assert len(operations) == len(keep), [o["name"] for o in found]
         for operation in operations:
             if operation["name"] == "authorise_repair":
                 operation["facts"] = FACTS
@@ -149,19 +218,20 @@ def configure(screen, builder, checker, desk_url):
     builder("POST", "/v1/documents", data={"collection": "fleet-policy"},
             files={"file": ("maintenance-policy.md", screen.get("/ui/policy").content, "text/markdown")})
     rule(builder, checker, LIMIT)
-    saved = builder("PUT", "/v1/rules/purchase-orders", json={
-        "tool": "finance.create_purchase_order", "when": "True", "level": "act", "approver_role": "approver"})
-    checker("POST", "/v1/rules/purchase-orders/publish", json={"version": saved["version"]})
-    builder("PUT", "/v1/studio/agents/quote-checker", json={
-        "name": "quote-checker", "owner": "fleet-operations", "purpose": "Check a workshop quote and act on it",
-        "risk_tier": "medium", "instructions": "Get the quote, authorise it, then raise the purchase order.",
-        "tools": ["fleetdesk.get_quote", "fleetdesk.authorise_repair", "finance.create_purchase_order"],
-        "knowledge": ["fleet-policy"], "tests": [{"input": "What is your job?"}]})
-    outcome = builder("POST", "/v1/studio/agents/quote-checker/tests")
-    assert outcome["passed"], outcome
-    builder("POST", "/v1/studio/agents/quote-checker/submit")
-    checker("POST", "/v1/studio/agents/quote-checker/review", json={"approve": True})
-    builder("PUT", "/v1/routes", json=[{"type": "workshop.quote.submitted", "agent": "quote-checker"}])
+    for name, tool in RULES.items():
+        publish_rule(builder, checker, name, tool)
+    agent(builder, checker, "quote-checker", "Check a workshop quote and act on it",
+          "Get the quote, authorise it, then raise the purchase order.",
+          ["fleetdesk.get_quote", "fleetdesk.authorise_repair", "fleetdesk.query_quote",
+           "finance.create_purchase_order"], knowledge=["fleet-policy"])
+    agent(builder, checker, "insurance-clerk", "Claim an authorised repair on insurance",
+          "Submit the claim for the quote.", ["insureco.submit_claim"])
+    agent(builder, checker, "yard-planner", "Get an insured repair into the yard",
+          "Check the yard, book or reserve, tell the customer.",
+          ["fleetdesk.get_yard", "fleetdesk.book_bay", "fleetdesk.reserve_slot", "fleetdesk.get_quote",
+           "fleetdesk.send_message"])
+    builder("PUT", "/v1/routes",
+            json=[{"type": event, "agent": who, "case": "repair"} for event, who in ROUTES.items()])
     source = builder("POST", "/v1/sources", json={"name": "fleetdesk"})["key"]
     assert screen.post("/ui/event-key", json={"key": source}).status_code == 200
 
@@ -174,29 +244,62 @@ def waiting(person):
     return person("GET", "/v1/inbox")["approvals"]
 
 
-def test_the_truck_repair_journey(demo):
+def quote(screen, quote_id):
+    return state(screen)["quotes"][quote_id]
+
+
+def approve(checker, quote_id):
+    run = until(lambda: waiting(checker))[0]
+    checker("POST", f"/v1/runs/{run['id']}/approval", json={"approved": True})
+
+
+def test_from_quote_to_repair_yard(demo):
     screen, builder, checker, desk_url = demo
     assert screen.post("/ui/quotes/Q-1003").status_code == 409  # not connected to anything yet
     configure(screen, builder, checker, desk_url)
 
+    # The truck: a person approves the work, then insurance and the yard follow by themselves.
     assert screen.post("/ui/quotes/Q-1003").status_code == 200
     run = until(lambda: waiting(checker))[0]
     facts = run["pending"]["calls"][0]["facts"]
     assert (facts["amount"], facts["vehicle_class"]) == (4200, "heavy")
-    assert state(screen)["quotes"]["Q-1003"]["status"] == "with SignalWorx"
-    checker("POST", f"/v1/runs/{run['id']}/approval", json={"approved": True})
-    until(lambda: state(screen)["purchase_orders"])
-    assert state(screen)["quotes"]["Q-1003"]["status"] == "authorised"
+    approve(checker, "Q-1003")
+    until(lambda: quote(screen, "Q-1003")["yard"] == "booked today")
+    assert quote(screen, "Q-1003")["insurance"] == "approved"
+    until(lambda: state(screen)["messages"])
+    assert state(screen)["yard"]["bays_free"] == 0
+
+    # The next truck: above the insurer's cover, and the yard is now full.
+    screen.post("/ui/quotes/Q-1004")
+    approve(checker, "Q-1004")
+    until(lambda: quote(screen, "Q-1004")["insurance"] == "with assessor")
+    assert quote(screen, "Q-1004")["yard"] == "none"
+    screen.post("/ui/assessor/Q-1004/approve")
+    until(lambda: quote(screen, "Q-1004")["yard"].startswith("waiting"))
+    until(lambda: len(state(screen)["messages"]) == 2)
+
+    # The first truck arrives and is repaired; the waiting one is booked with nobody asked.
+    assert screen.post("/ui/yard/Q-1003/arrived").status_code == 200
+    assert screen.post("/ui/yard/Q-1003/completed").status_code == 200
+    until(lambda: quote(screen, "Q-1004")["yard"] == "booked today")
+    assert waiting(checker) == []
+    cases = builder("GET", "/v1/cases")
+    assert len(cases) == 2, cases  # one for each truck, holding every agent that worked on it
 
     screen.post("/ui/reset")
-    screen.post("/ui/quotes/Q-1001")  # within the limit: nobody is asked
-    until(lambda: state(screen)["purchase_orders"])
+    screen.post("/ui/quotes/Q-1002")  # sent back: nothing moves on to insurance or the yard
+    until(lambda: quote(screen, "Q-1002")["status"] == "sent back")
+    assert quote(screen, "Q-1002")["insurance"] == "none" and waiting(checker) == []
+
+    screen.post("/ui/reset")
+    screen.post("/ui/quotes/Q-1001")  # within the limit: nobody is asked from quote to yard
+    until(lambda: quote(screen, "Q-1001")["yard"] == "booked today")
     assert waiting(checker) == []
 
     screen.post("/ui/reset")
     rule(builder, checker, "amount <= 5000")  # the business changes its mind, on screen
     screen.post("/ui/quotes/Q-1003")
-    until(lambda: state(screen)["purchase_orders"])
+    until(lambda: quote(screen, "Q-1003")["yard"] == "booked today")
     assert waiting(checker) == []
 
 
