@@ -2,7 +2,7 @@
 
 import copy
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
 VEHICLES = {
     "VH-101": {"registration": "DEMO-101", "class": "light", "model": "Delivery van", "customer": "Harbour Couriers",
@@ -12,6 +12,8 @@ VEHICLES = {
                "recent_work": [{"work": "battery replacement", "months_ago": 2}]},
     "VH-202": {"registration": "DEMO-202", "class": "light", "model": "Utility", "customer": "Northside Plumbing",
                "odometer": 33100, "lease_covers_maintenance": True, "recent_work": []},
+    "VH-302": {"registration": "DEMO-302", "class": "heavy", "model": "Prime mover", "customer": "Southern Freight",
+               "odometer": 431000, "lease_covers_maintenance": True, "recent_work": []},
     "VH-301": {"registration": "DEMO-301", "class": "heavy", "model": "Rigid truck", "customer": "Southern Freight",
                "odometer": 212500, "lease_covers_maintenance": True, "recent_work": []},
 }
@@ -22,7 +24,13 @@ QUOTES = {
                "notes": "Battery will not hold charge."},
     "Q-1003": {"vehicle_id": "VH-301", "workshop": "Freight Diesel", "work": "clutch replacement", "amount": 4200.0,
                "notes": "Fault diagnosis report attached: clutch plate worn through."},
+    "Q-1004": {"vehicle_id": "VH-302", "workshop": "Freight Diesel", "work": "gearbox replacement", "amount": 9800.0,
+               "notes": "Fault diagnosis report attached: gearbox bearing failure."},
 }
+# The insurer approves a claim up to this by itself; above it, its assessor decides.
+COVER = {"light": 2000.0, "heavy": 6000.0}
+BAYS = 2
+REPAIR_DAYS = 2
 HIRE = {
     "light": {"option_id": "HIRE-UTE", "vehicle": "Utility, 3 days", "total": 340.0},
     "heavy": {"option_id": "HIRE-TRUCK", "vehicle": "Rigid truck, 3 days", "total": 1450.0},
@@ -37,7 +45,12 @@ class Book:
     def reset(self):
         with self.lock:
             self.vehicles = copy.deepcopy(VEHICLES)
-            self.quotes = {k: {**v, "status": "not submitted"} for k, v in QUOTES.items()}
+            self.quotes = {k: {**v, "status": "not submitted", "insurance": "none", "yard": "none"}
+                           for k, v in QUOTES.items()}
+            # The repair yard. One bay is already taken, so only one more vehicle fits today.
+            today = date.today()
+            self.bookings: dict[str, dict] = {"Q-0990": {
+                "vehicle_id": "VH-202", "status": "in yard", "until": (today + timedelta(days=2)).isoformat()}}
             self.roadside: dict[str, dict] = {}
             self.hires: dict[str, dict] = {}
             self.messages: list[dict] = []
@@ -51,7 +64,28 @@ class Book:
             self.activity.insert(0, {"at": datetime.now(UTC).isoformat(timespec="seconds"), "who": who, "text": text})
             del self.activity[100:]
 
+    def yard(self) -> dict:
+        with self.lock:
+            today = date.today()
+            held = {k: v for k, v in self.bookings.items() if v["status"] in ("booked", "in yard")}
+            waiting = [{"quote_id": k, **v} for k, v in self.bookings.items() if v["status"] == "waiting"]
+            free = BAYS - len(held)
+            leaving = sorted(v["until"] for v in held.values())
+            if free > len(waiting):
+                earliest = today.isoformat()
+            elif len(waiting) - free < len(leaving):
+                earliest = max(leaving[len(waiting) - free], today.isoformat())
+            else:  # every bay that empties is already promised
+                last = date.fromisoformat(max([*leaving, today.isoformat()]))
+                earliest = (last + timedelta(days=REPAIR_DAYS)).isoformat()
+            # A free bay is not on offer to a newcomer while somebody is waiting for it.
+            return {"bays_total": BAYS, "bays_free": free, "available_today": max(free - len(waiting), 0),
+                    "earliest_slot": earliest,
+                    "wait_days": (date.fromisoformat(earliest) - today).days,
+                    "holding_a_bay": [{"quote_id": k, **v} for k, v in held.items()], "waiting": waiting}
+
     def state(self) -> dict:
         with self.lock:
             return copy.deepcopy({k: getattr(self, k) for k in (
-                "vehicles", "quotes", "roadside", "hires", "messages", "purchase_orders", "invoices", "activity")})
+                "vehicles", "quotes", "bookings", "roadside", "hires", "messages",
+                "purchase_orders", "invoices", "activity")})

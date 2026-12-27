@@ -10,3 +10,11 @@ Query the workshop and ask for a warranty claim before any payment.
 
 ## Clutches
 Clutch replacement on a heavy vehicle needs the fault diagnosis report from the workshop.
+
+## Gearboxes
+Gearbox replacement on a heavy vehicle needs the fault diagnosis report from the workshop.
+
+## The repair yard
+An authorised repair is claimed on insurance before the vehicle moves. Once the claim is approved,
+book a bay the same day if one is available, otherwise reserve the earliest slot, and tell the
+customer which it is.

@@ -13,7 +13,9 @@ import hashlib
 import hmac
 import logging
 import os
+import threading
 import uuid
+from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
@@ -22,7 +24,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from .data import HIRE, Book
+from .data import COVER, HIRE, REPAIR_DAYS, Book
 
 log = logging.getLogger("fleetdesk")
 PAGE = Path(__file__).with_name("index.html")
@@ -41,6 +43,19 @@ class Roadside(BaseModel):
 class Booking(BaseModel):
     vehicle_id: str
     option_id: str
+
+
+class Claim(BaseModel):
+    quote_id: str
+
+
+class BayBooking(BaseModel):
+    quote_id: str
+
+
+class Reservation(BaseModel):
+    quote_id: str
+    from_date: str = Field(description="The first day the bay is wanted, as YYYY-MM-DD")
 
 
 class EventKey(BaseModel):
@@ -103,6 +118,35 @@ def create_app(settings: dict | None = None) -> FastAPI:
             raise HTTPException(404, "no such vehicle")
         return book.vehicles[vehicle_id]
 
+    def emit(type_: str, subject: str, data: dict):
+        """Report that something happened. Sent aside, so the call that caused it is answered first."""
+        if not link["key"]:
+            return
+        key = link["key"]
+        body = {"id": uuid.uuid4().hex, "type": type_, "subject": subject, "data": data}
+
+        def send():
+            try:
+                reply = httpx.post(f"{platform}/v1/events", json=body, headers={"x-api-key": key}, timeout=30)
+                said = "Sent" if reply.status_code == 202 else f"Could not send ({reply.status_code})"
+            except httpx.HTTPError:
+                said = "Could not send"
+            book.note("FleetDesk", f"{said} {type_} for {subject}")
+
+        threading.Thread(target=send, daemon=True).start()
+
+    def ready_for_the_yard(quote_id: str) -> dict:
+        quote = quote_of(quote_id)
+        if quote["status"] != "authorised" or quote["insurance"] != "approved":
+            raise HTTPException(409, "only authorised work with an approved insurance claim can be booked in")
+        return quote
+
+    def insurance_approved(quote_id: str):
+        quote = quote_of(quote_id)
+        quote.update(insurance="approved", claim_ref=f"CLM-{quote_id}")
+        book.note("InsureCo", f"Approved the claim for {quote_id}")
+        emit("insurance.claim.approved", quote_id, {"quote_id": quote_id, "claim_ref": quote["claim_ref"]})
+
     guarded = [Depends(system)]
 
     @app.get("/api/quotes/{quote_id}", dependencies=guarded, operation_id="get_quote",
@@ -123,6 +167,7 @@ def create_app(settings: dict | None = None) -> FastAPI:
             quote = quote_of(quote_id)
             quote.update(status="authorised", authorisation=f"AUTH-{quote_id}")
             book.note("SignalWorx", f"Authorised {quote_id}: {quote['work']}, {quote['amount']:,.0f}")
+            emit("repair.authorised", quote_id, {"quote_id": quote_id})
             return {"quote_id": quote_id, "status": "authorised", "reference": quote["authorisation"]}
 
         return once(idempotency_key, act)
@@ -220,6 +265,68 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
         return once(idempotency_key, act)
 
+    @app.get("/api/yard", dependencies=guarded, operation_id="get_yard",
+             summary="The repair yard: free bays, who holds them, who is waiting and the earliest slot")
+    def get_yard():
+        return book.yard()
+
+    @app.post("/api/yard/bookings", dependencies=guarded, operation_id="book_bay",
+              summary="Book a free bay for a vehicle today")
+    def book_bay(body: BayBooking, idempotency_key: str = Header(default="")):
+        def act():
+            quote = ready_for_the_yard(body.quote_id)
+            yard = book.yard()
+            held = book.bookings.get(body.quote_id, {}).get("status")
+            if held in ("booked", "in yard"):
+                return {"quote_id": body.quote_id, "status": held}
+            next_in_line = yard["waiting"] and yard["waiting"][0]["quote_id"] == body.quote_id
+            if not (yard["bays_free"] >= 1 if next_in_line else yard["available_today"] >= 1):
+                raise HTTPException(409, f"no bay is free; the earliest slot is {yard['earliest_slot']}")
+            until = (date.today() + timedelta(days=REPAIR_DAYS)).isoformat()
+            book.bookings[body.quote_id] = {"vehicle_id": quote["vehicle_id"], "status": "booked", "until": until}
+            quote["yard"] = "booked today"
+            book.note("Yard", f"Bay booked for {quote['vehicle_id']} ({body.quote_id})")
+            return {"quote_id": body.quote_id, "status": "booked", "vehicle_id": quote["vehicle_id"], "until": until}
+
+        return once(idempotency_key, act)
+
+    @app.post("/api/yard/reservations", dependencies=guarded, operation_id="reserve_slot",
+              summary="Reserve the next slot for a vehicle when no bay is free")
+    def reserve_slot(body: Reservation, idempotency_key: str = Header(default="")):
+        def act():
+            quote = ready_for_the_yard(body.quote_id)
+            yard = book.yard()
+            if body.quote_id in book.bookings:
+                return {"quote_id": body.quote_id, **book.bookings[body.quote_id]}
+            if yard["earliest_slot"] == date.today().isoformat():
+                raise HTTPException(409, "a bay is free today: book it instead")
+            if body.from_date < yard["earliest_slot"]:
+                raise HTTPException(409, f"the earliest slot is {yard['earliest_slot']}")
+            book.bookings[body.quote_id] = {"vehicle_id": quote["vehicle_id"], "status": "waiting",
+                                            "from": body.from_date}
+            quote["yard"] = f"waiting, from {body.from_date}"
+            book.note("Yard", f"Reserved {body.from_date} for {quote['vehicle_id']} ({body.quote_id})")
+            return {"quote_id": body.quote_id, "status": "waiting", "from": body.from_date}
+
+        return once(idempotency_key, act)
+
+    @app.post("/insurer/claims", dependencies=guarded, operation_id="submit_claim",
+              summary="Claim an authorised repair on the vehicle's insurance")
+    def submit_claim(body: Claim, idempotency_key: str = Header(default="")):
+        def act():
+            quote = quote_of(body.quote_id)
+            if quote["status"] != "authorised":
+                raise HTTPException(409, "only authorised work can be claimed")
+            if quote["insurance"] == "none":
+                if quote["amount"] <= COVER[vehicle_of(quote["vehicle_id"])["class"]]:
+                    insurance_approved(body.quote_id)
+                else:
+                    quote["insurance"] = "with assessor"
+                    book.note("InsureCo", f"{body.quote_id} is above cover; an assessor will decide")
+            return {"quote_id": body.quote_id, "claim": quote["insurance"]}
+
+        return once(idempotency_key, act)
+
     # ---- the screen the presenter uses ----
 
     def presenter(authorization: str = Header(default="")):
@@ -258,7 +365,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
     @app.get("/ui/state", dependencies=shown)
     def state():
-        return {**book.state(), "connected": bool(link["key"]), "studio": f"{platform}/studio/", "address": public}
+        return {**book.state(), "yard": book.yard(), "connected": bool(link["key"]),
+                "studio": f"{platform}/studio/", "address": public}
 
     # What an administrator needs to connect these applications in the Studio.
 
@@ -268,7 +376,7 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
     @app.get("/ui/openapi/{system_name}", dependencies=shown)
     def description(system_name: str):
-        prefix = {"fleetdesk": "/api/", "financehub": "/finance/"}.get(system_name)
+        prefix = {"fleetdesk": "/api/", "financehub": "/finance/", "insureco": "/insurer/"}.get(system_name)
         if not prefix:
             raise HTTPException(404, "no such system")
         return get_openapi(title=system_name, version="1",
@@ -289,6 +397,45 @@ def create_app(settings: dict | None = None) -> FastAPI:
         out = publish("workshop.quote.submitted", quote_id, {"quote_id": quote_id})
         quote["status"] = "with SignalWorx"
         return out
+
+    @app.post("/ui/assessor/{quote_id}/{decision}", dependencies=shown)
+    def assessor(quote_id: str, decision: str):
+        """What a person at the insurer does with a claim above cover."""
+        quote = quote_of(quote_id)
+        if quote["insurance"] != "with assessor" or decision not in ("approve", "decline"):
+            raise HTTPException(409, "there is no claim waiting for that")
+        if decision == "approve":
+            insurance_approved(quote_id)
+        else:
+            quote["insurance"] = "declined"
+            book.note("InsureCo", f"Declined the claim for {quote_id}")
+        return {"claim": quote["insurance"]}
+
+    @app.post("/ui/yard/{quote_id}/arrived", dependencies=shown)
+    def arrived(quote_id: str):
+        with book.lock:
+            booking = book.bookings.get(quote_id)
+            if not booking or booking["status"] != "booked":
+                raise HTTPException(409, "no vehicle is expected for that")
+            booking["status"] = "in yard"
+            book.quotes[quote_id]["yard"] = "in yard"
+            book.note("Yard", f"{booking['vehicle_id']} has arrived")
+        return booking
+
+    @app.post("/ui/yard/{quote_id}/completed", dependencies=shown)
+    def completed(quote_id: str):
+        with book.lock:
+            booking = book.bookings.get(quote_id)
+            if not booking or booking["status"] != "in yard":
+                raise HTTPException(409, "that vehicle is not in the yard")
+            booking["status"] = "done"
+            if quote_id in book.quotes:
+                book.quotes[quote_id]["yard"] = "repaired"
+            book.note("Yard", f"{booking['vehicle_id']} is repaired; its bay is free")
+            following = next((k for k, v in book.bookings.items() if v["status"] == "waiting"), None)
+        if following:
+            emit("yard.bay.freed", following, {"quote_id": following, "freed_by": booking["vehicle_id"]})
+        return booking
 
     @app.post("/ui/breakdown/{vehicle_id}", dependencies=shown)
     def breakdown(vehicle_id: str):
