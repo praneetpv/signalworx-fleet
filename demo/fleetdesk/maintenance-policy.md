@@ -26,9 +26,9 @@ to explain it, even when it is within the spending limit.
 | Gearbox, heavy vehicle | 8,000 to 11,000 |
 
 ## The repair yard
-An authorised repair is claimed on insurance before the vehicle moves. Once the claim is approved,
-book a bay the same day if one is available, otherwise reserve the earliest slot, and tell the
-customer which it is. Never promise a date the yard has not confirmed.
+Once the insurance claim is approved, find out how long the repair is likely to take, then book a bay
+the same day if one is available, otherwise reserve the earliest slot. Tell the customer the date and
+the expected days. Never promise a date the yard has not confirmed.
 
 ## When a repair takes longer
 Move every waiting vehicle whose date can no longer be met to the earliest slot, and tell each of

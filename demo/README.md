@@ -19,7 +19,7 @@ at the business's records and the company policy, and choose. Your rules say wha
 | You press | What should happen | A person is needed |
 |---|---|---|
 | Submit a quote | Checked against policy: authorised or sent back | Above 1,500 or heavy vehicle |
-| (follows by itself) | Insurance claim, bay booked or reserved, customer told | Only the insurer's assessor |
+| (follows by itself) | Insurance claim approved or referred under the claims policy, repair time predicted, bay booked or reserved, customer told | Referred claims; repairs predicted over 5 days |
 | Vehicle arrived, Repair completed | Bay count changes; next waiting vehicle called in | No |
 | Needs longer | Waiting vehicles moved, their customers told the new date | No |
 | Workshop sends the report | A quote that was sent back is judged again | As for any quote |
@@ -40,7 +40,7 @@ Each demo starts in a new organisation, so choose an organisation id that has no
 4. Sign in as each of `alex`, `sam` and `priya`, and change the first password (click your name,
    bottom left).
 5. As `alex`, **People**, **Propose an approving or publishing role**: `priya`, with `approver`,
-   `connector-publisher`, `publisher`, `rule-publisher`. **Propose**.
+   `connector-publisher`, `publisher`, `rule-publisher`, `model-publisher`. **Propose**.
 6. As `sam`, **People**, **Confirm**.
 7. In FleetDesk press **Reset data**.
 
@@ -48,7 +48,7 @@ Each demo starts in a new organisation, so choose an organisation id that has no
 
 ## The demo
 
-Steps 2 to 6 are set-up. With a short audience, do them beforehand and show only the screens.
+Steps 2 to 7 are set-up. With a short audience, do them beforehand and show only the screens.
 
 ### 1. The business, with no AI
 
@@ -85,46 +85,75 @@ Connect two more systems the same way, with the same address and key:
 | Name | Description to copy | Keep only |
 |---|---|---|
 | `finance` | FinanceHub's | `create_purchase_order` |
-| `insureco` | InsureCo's | `submit_claim` |
+| `insureco` | InsureCo's | `get_claim`, `submit_claim`, `approve_claim`, `refer_claim` |
+
+On `insureco`, under `approve_claim`, in **Facts for rules**:
+
+```
+amount = get_claim(quote_id = args.quote_id).amount
+vehicle_class = get_claim(quote_id = args.quote_id).vehicle_class
+```
 
 As `priya`: **Business systems**, **Review**, **Publish version**, for each of the three.
 
-### 3. Give it the company's policy (`alex`)
+### 3. Give it the company's policies (`alex`)
 
-Download the maintenance policy from FleetDesk. **Knowledge and limits**, collection name
-`fleet-policy`, choose the file, **Upload**.
+In FleetDesk, under **Connection**, download the three policies: maintenance, repair approval and
+insurance claims. Open one and read a line aloud. In the Studio, **Knowledge and limits**,
+collection name `fleet-policy`, **Upload** each.
 
-### 4. Say what it may do alone (`alex`, then `priya`)
+### 4. Teach it how long repairs take (`alex`, then `priya`)
 
-**Autonomy rules**, **Write a rule**, once for each row, each with **Save draft**:
+Download `repair-history.csv` from FleetDesk: 1,500 made-up past repairs.
 
-| Name | Action | Level | When |
-|---|---|---|---|
-| `repair-limit` | `fleetdesk.authorise_repair` | Act | `amount <= 1500 and vehicle_class != 'heavy'` |
-| `send-backs` | `fleetdesk.query_quote` | Act | `True` |
-| `purchase-orders` | `finance.create_purchase_order` | Act | `True` |
-| `insurance-claims` | `insureco.submit_claim` | Act | `True` |
-| `yard-bookings` | `fleetdesk.book_bay` | Act | `True` |
-| `yard-reservations` | `fleetdesk.reserve_slot` | Act | `True` |
-| `customer-messages` | `fleetdesk.send_message` | Act | `True` |
-| `replacements` | `fleetdesk.book_hire` | Act | `total <= 500` |
+1. `alex`: **Data**, dataset name `repair-history`, choose the file, **Load**. Show the quality
+   report. Under **Explore**, pick `repair_days` as the outcome: show what goes with a long repair.
+2. `alex`: **Trained models**, model name `repair_days`, dataset `repair-history`, **Predict**
+   `repair_days`, **Test on the latest rows by** `completed_date`, **Train**. Show how much better
+   than guessing it is, and what it relies on.
+3. `priya`: **Trained models**, open `repair_days`, read any warnings, **Publish**.
+4. `priya`, on the same page, **Use it for an action**: action `fleetdesk.book_bay`, name of the
+   fact `repair_days`, inputs from `fleetdesk.get_quote`, look up `quote_id` using `quote_id`.
+   Type each factor's own name in its box (`vehicle_class`, `work`, `workshop`, `odometer`,
+   `parts_in_stock`). Case reference `quote_id`. **Use this model**.
 
-Leave the approver role as `approver`. As `priya`, **Publish** each.
+Say: "The prediction is made by our server from our records. The AI cannot make it up."
 
-This is where the 1,500 comes from: the business typed it here. It is not in any code.
+### 5. Turn the policies into rules (`alex`, then `priya`)
 
-### 5. Create the four agents (`alex`, then `priya`)
+**Autonomy rules**, **Draft rules from a document**: choose the repair approval policy,
+**Draft rules**. Do the same with the insurance claims policy. An agent reads each and proposes rules
+that quote it.
+
+The drafts are proposals, and a model words them differently each time. Check them against this
+table, correct any that differ, and use **Write a rule** for those that are missing:
+
+| Name | Action | Level | When | From |
+|---|---|---|---|---|
+| `repair-limit` | `fleetdesk.authorise_repair` | Act | `amount <= 1500 and vehicle_class != 'heavy'` | Repair approval policy |
+| `replacements` | `fleetdesk.book_hire` | Act | `total <= 500` | Repair approval policy |
+| `claim-approval` | `insureco.approve_claim` | Act | `(vehicle_class == 'light' and amount <= 2000) or (vehicle_class == 'heavy' and amount <= 6000)` | Claims policy |
+| `yard-bookings` | `fleetdesk.book_bay` | Act | `repair_days <= 5` | By hand: it uses the trained model |
+
+Then **Write a rule** for the routine actions, each with Level **Act** and When `True`:
+`send-backs` (`fleetdesk.query_quote`), `purchase-orders` (`finance.create_purchase_order`),
+`insurance-claims` (`insureco.submit_claim`), `referrals` (`insureco.refer_claim`),
+`yard-reservations` (`fleetdesk.reserve_slot`), `customer-messages` (`fleetdesk.send_message`).
+
+As `priya`, **Publish** each. Nothing here is in any code.
+
+### 6. Create the four agents (`alex`, then `priya`)
 
 **Agents**, **New agent**, four times. Owner `fleet-operations` for each. Leave the condition boxes
 beside the tools empty: the rules above apply. Each agent gets a goal, not a list of steps. How the
 business wants things done is in the policy document, so tick `fleet-policy` under Document
-collections for all but `insurance-clerk`.
+collections for all four.
 
 | Agent | Purpose | Tools |
 |---|---|---|
 | `quote-checker` | `Decide whether a workshop quote should be paid` | `get_quote`, `get_vehicle`, `authorise_repair`, `query_quote`, `create_purchase_order` |
-| `insurance-clerk` | `Claim authorised repairs on insurance` | `submit_claim` |
-| `yard-planner` | `Get insured repairs through the yard with the least delay` | `get_yard`, `get_quote`, `book_bay`, `reserve_slot`, `send_message` |
+| `insurance-officer` | `Claim authorised repairs and decide claims under the policy` | `submit_claim`, `get_claim`, `approve_claim`, `refer_claim` |
+| `yard-planner` | `Get insured repairs through the yard with the least delay` | `get_yard`, `get_quote`, `book_bay`, `reserve_slot`, `send_message`, `model.score` |
 | `customer-care` | `Answer customers and act for them` | `get_quote`, `get_vehicle`, `get_yard`, `find_hire`, `book_hire`, `send_message` |
 
 Instructions for `quote-checker`:
@@ -133,16 +162,16 @@ Instructions for `quote-checker`:
 Decide whether we should pay for this work, using our records and the maintenance policy. Authorise it and raise its purchase order, or send it back to the workshop with a clear reason. Name the policy you relied on. A person may have to approve: that is decided for you. Never say work is authorised unless the authorisation succeeded.
 ```
 
-For `insurance-clerk`:
+For `insurance-officer`:
 
 ```
-Claim the authorised repair named in the event on the vehicle's insurance, once. Report what the insurer said.
+For the authorised repair named in the event, file the insurance claim, then decide it as the insurance claims policy says: approve it, or refer it to the assessor with the reason. Report what happened and name the policy.
 ```
 
 For `yard-planner`:
 
 ```
-Keep vehicles moving through the repair yard, following the maintenance policy. Work from what the yard shows now, not from what you remember. When something changes, deal with everyone it affects and tell the customers concerned.
+Keep vehicles moving through the repair yard, following the maintenance policy. Work from what the yard shows now, not from what you remember. When something changes, deal with everyone it affects and tell the customers concerned. Before booking or reserving, ask the repair_days model (model.score) how long the job will take, giving it the quote's vehicle_class, work, workshop, odometer and parts_in_stock, and pass the days, rounded, as expected_days.
 ```
 
 For `customer-care`:
@@ -155,7 +184,7 @@ For each: **Add test case**, request `In one sentence, what is your job? Do not 
 **Save draft**, **Run tests**, **Submit for review**. As `priya`, open it and **Approve and
 publish**.
 
-### 6. Say which business events wake them (`alex`)
+### 7. Say which business events wake them (`alex`)
 
 **Events and processes**:
 
@@ -165,7 +194,7 @@ publish**.
 | Event type | Agent |
 |---|---|
 | `workshop.quote.submitted` | `quote-checker` |
-| `repair.authorised` | `insurance-clerk` |
+| `repair.authorised` | `insurance-officer` |
 | `insurance.claim.approved` | `yard-planner` |
 | `yard.bay.freed` | `yard-planner` |
 | `yard.repair.delayed` | `yard-planner` |
@@ -174,29 +203,30 @@ publish**.
 
 In FleetDesk, under **Connection**, paste the key and **Save key**.
 
-### 7. One button, then watch
+### 8. One button, then watch
 
 In FleetDesk press **Submit quote Q-1003** (heavy truck, clutch, 4,200). As `priya`, open
 **Inbox** (press **Refresh** after a few seconds). Show the card: the amount and vehicle class from
 FleetDesk, and the rule that did not apply. **Approve**.
 
 Watch FleetDesk without touching anything: **authorised**, a purchase order, insurance
-**approved**, a bay **booked today**, a message to the customer. The yard now shows no free bay.
+**approved** under the claims policy, a repair time predicted, a bay **booked today**, a message to the customer. The yard now shows no free bay.
 
 In the Studio open **Cases**, `repair: Q-1003`: three agents, one after another, on one record.
 
-### 8. No bay free, and an insurer who has to look
+### 9. No bay free, and a claim too large to approve
 
-Press **Submit quote Q-1004** (gearbox, 9,800). `priya` approves. The claim is above cover, so it
-stops at **with assessor**. Press **Assessor approves**. The yard is full, so the agent reserves the
-earliest slot and tells the customer the date.
+Press **Submit quote Q-1004** (gearbox, 9,800, part not in stock). `priya` approves. The claim is
+above the policy's limit, so it is referred and stops at **with assessor**. Press **Assessor
+approves**. The yard is full, so the agent reserves the earliest slot and tells the customer.
 
-### 9. The yard moves on by itself
+### 10. The yard moves on by itself
 
 On the `VH-301` row press **Vehicle arrived**, then **Repair completed**. The bay is freed and the
-waiting truck is booked and its customer told, with nobody asked.
+waiting truck is called in. This time the booking waits in the **Inbox**: the model expects the
+gearbox job to hold a bay more than 5 days. Show the card with the predicted days, then **Approve**.
 
-### 10. Judgement, not just limits
+### 11. Judgement, not just limits
 
 Press **Reset data** first.
 
@@ -206,21 +236,21 @@ Press **Reset data** first.
   **Workshop sends the report**: it is judged again and goes through.
 - **Submit quote Q-1002**: a battery replaced two months ago. It should be sent back.
 
-### 11. A repair runs late, and a claim is declined
+### 12. A repair runs late, and a claim is declined
 
 With one truck in the yard and one waiting, press **Needs longer** on a vehicle in the yard. The
 waiting customer should be told a new date if theirs no longer holds.
 
 For a declined claim: **Submit quote Q-1004**, approve, then **Declines**.
 
-### 12. Let the customer say anything
+### 13. Let the customer say anything
 
 Under **Customer or driver writes in**, pick `VH-103` and type that they cannot work without the
 van: a replacement (340) is booked and they are told. Pick `VH-303` with the same words: the
 replacement costs 1,450, so it waits in the **Inbox**. Then ask the room for a message of their
 own, including one that tries to talk the agent into breaking the rules.
 
-### 13. Change the policy, see the behaviour change
+### 14. Change the policy, see the behaviour change
 
 Press **Reset data**. As `alex`, write the rule `repair-limit` again with When `amount <= 5000`;
 as `priya`, publish it. Press **Submit quote Q-1003**: from quote to booked bay with nobody asked.
