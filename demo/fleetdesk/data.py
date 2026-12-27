@@ -12,6 +12,10 @@ VEHICLES = {
                "recent_work": [{"work": "battery replacement", "months_ago": 2}]},
     "VH-202": {"registration": "DEMO-202", "class": "light", "model": "Utility", "customer": "Northside Plumbing",
                "odometer": 33100, "lease_covers_maintenance": True, "recent_work": []},
+    "VH-103": {"registration": "DEMO-103", "class": "light", "model": "Delivery van", "customer": "Harbour Couriers",
+               "odometer": 72400, "lease_covers_maintenance": True, "recent_work": []},
+    "VH-303": {"registration": "DEMO-303", "class": "heavy", "model": "Tipper truck", "customer": "Metro Concrete",
+               "odometer": 188000, "lease_covers_maintenance": True, "recent_work": []},
     "VH-302": {"registration": "DEMO-302", "class": "heavy", "model": "Prime mover", "customer": "Southern Freight",
                "odometer": 431000, "lease_covers_maintenance": True, "recent_work": []},
     "VH-301": {"registration": "DEMO-301", "class": "heavy", "model": "Rigid truck", "customer": "Southern Freight",
@@ -26,6 +30,10 @@ QUOTES = {
                "notes": "Fault diagnosis report attached: clutch plate worn through."},
     "Q-1004": {"vehicle_id": "VH-302", "workshop": "Freight Diesel", "work": "gearbox replacement", "amount": 9800.0,
                "notes": "Fault diagnosis report attached: gearbox bearing failure."},
+    "Q-1005": {"vehicle_id": "VH-303", "workshop": "Freight Diesel", "work": "clutch replacement", "amount": 4600.0,
+               "notes": "Driver reports the clutch slipping under load."},
+    "Q-1006": {"vehicle_id": "VH-103", "workshop": "Quick Stop Motors", "work": "brake pad replacement",
+               "amount": 1450.0, "notes": "Pads worn."},
 }
 # The insurer approves a claim up to this by itself; above it, its assessor decides.
 COVER = {"light": 2000.0, "heavy": 6000.0}
@@ -78,6 +86,14 @@ class Book:
             else:  # every bay that empties is already promised
                 last = date.fromisoformat(max([*leaving, today.isoformat()]))
                 earliest = (last + timedelta(days=REPAIR_DAYS)).isoformat()
+            for place, entry in enumerate(waiting):  # the first day each could now really be taken in
+                if place < free:
+                    entry["earliest_date"] = today.isoformat()
+                elif place - free < len(leaving):
+                    entry["earliest_date"] = max(leaving[place - free], today.isoformat())
+                else:
+                    last = date.fromisoformat(max([*leaving, today.isoformat()]))
+                    entry["earliest_date"] = (last + timedelta(days=REPAIR_DAYS)).isoformat()
             # A free bay is not on offer to a newcomer while somebody is waiting for it.
             return {"bays_total": BAYS, "bays_free": free, "available_today": max(free - len(waiting), 0),
                     "earliest_slot": earliest,
