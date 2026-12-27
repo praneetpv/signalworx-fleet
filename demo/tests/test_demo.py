@@ -465,6 +465,38 @@ def test_a_declined_claim_stops_at_the_customer(demo):
     assert quote(screen, "Q-1004")["yard"] == "none"
 
 
+def test_changed_training_data_changes_the_prediction(demo):
+    """The customer edits the history file, loads it as a new version, trains and publishes again."""
+    screen, builder, checker, _ = demo
+    history = screen.get("/ui/repair-history.csv").text.splitlines()
+    slower = [history[0]] + [f"{row.rsplit(',', 1)[0]},{float(row.rsplit(',', 1)[1]) * 2:.2f}" for row in history[1:]]
+    model = builder("GET", "/v1/models-trained")[0]
+    facts = {"vehicle_class": "heavy", "work": "clutch replacement", "workshop": "Freight Diesel",
+             "odometer": "212500", "parts_in_stock": "yes"}
+
+    def predict(number):
+        path = f"/v1/models-trained/{model['id']}/versions/{number}/predict"
+        return float(builder("POST", path, json={"inputs": facts})["prediction"])
+
+    before = predict(1)
+    dataset = model["dataset_id"]
+    builder("POST", f"/v1/datasets/{dataset}/versions",
+            files={"file": ("repair-history.csv", "\n".join(slower).encode(), "text/csv")})
+    until(lambda: builder("GET", f"/v1/datasets/{dataset}")["versions"][0]["status"] == "ready")
+    builder("POST", f"/v1/models-trained/{model['id']}/train",
+            json={"target": "repair_days", "split_by": "completed_date"})
+    until(lambda: builder("GET", f"/v1/models-trained/{model['id']}/versions/2")["status"] != "training", 180)
+    checker("POST", f"/v1/models-trained/{model['id']}/versions/2/publish", json={"accept_warnings": True})
+    assert predict(2) > before * 1.7
+
+    # The same booking that needed nobody now waits for a person, on the new model alone.
+    screen.post("/ui/reset")
+    screen.post("/ui/quotes/Q-1003")
+    until(lambda: quote(screen, "Q-1003")["yard"] != "none" or waiting(checker))
+    run = until(lambda: waiting(checker))[0]
+    assert run["pending"]["calls"][0]["facts"]["repair_days"] > 5
+
+
 def test_the_screen_and_the_apis_need_their_own_keys(demo):
     screen, *_ = demo
     base = str(screen.base_url)

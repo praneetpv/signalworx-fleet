@@ -256,6 +256,20 @@ Press **Reset data**. As `alex`, write the rule `repair-limit` again with When `
 as `priya`, publish it. Press **Submit quote Q-1003**: from quote to booked bay with nobody asked.
 No code changed, nothing was restarted.
 
+## Change it in front of them
+
+Everything the agents and rules go by is a file the customer can open, edit and load again. Download
+it from FleetDesk under **Connection**, edit it, and load it under the same file name.
+
+| Change | Load it | Then | What changes |
+|---|---|---|---|
+| A line in a policy, such as the usual price of brake pads | **Knowledge and limits**, `fleet-policy`, same file name: it replaces the old one | Nothing | The agents' next judgement |
+| A limit in a policy, such as 1,500 to 5,000 | The same | **Autonomy rules**, **Draft rules** from it; `priya` publishes | What may be done alone |
+| The repair history, such as doubling every `repair_days` | **Data**, `repair-history`, **Load a new version** | **Trained models**, train again; `priya` publishes | Predicted days, and who is asked |
+
+A limit is enforced by a published rule, not by the file, so that no upload alone can widen what the
+AI may do. A sentence taken out of a policy does not remove its rule: retire or change the rule.
+
 ## Worth knowing
 
 - With real models the wording of an agent's answer differs from run to run. The rules do not.
