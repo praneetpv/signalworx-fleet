@@ -1,5 +1,7 @@
-"""FleetDesk: a stand-in for a fleet company's own system, with a second application (FinanceHub),
-connected to SignalWorx both ways. It sends events in, and SignalWorx's agents call its APIs back.
+"""FleetDesk: a stand-in for a fleet company's own system, with a second application (FinanceHub).
+
+It is an ordinary business application. It offers APIs, and it reports events to SignalWorx once
+somebody gives it a sender's key. It configures nothing in SignalWorx: that is done in the Studio.
 
     DEMO_PASSWORD=... SIGNALWORX_URL=https://... PUBLIC_URL=https://... uvicorn --factory fleetdesk.app:create_app
 """
@@ -11,26 +13,20 @@ import hashlib
 import hmac
 import logging
 import os
-import threading
-import time
 import uuid
 from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import rehearse, setup
 from .data import HIRE, Book
 
 log = logging.getLogger("fleetdesk")
 PAGE = Path(__file__).with_name("index.html")
-
-
-class Amount(BaseModel):
-    amount: float
-    vehicle_class: str
+POLICY = Path(__file__).with_name("maintenance-policy.md")
 
 
 class Reason(BaseModel):
@@ -45,7 +41,10 @@ class Roadside(BaseModel):
 class Booking(BaseModel):
     vehicle_id: str
     option_id: str
-    total: float
+
+
+class EventKey(BaseModel):
+    key: str = Field(max_length=200)
 
 
 class Vehicle(BaseModel):
@@ -70,81 +69,13 @@ def create_app(settings: dict | None = None) -> FastAPI:
         raise RuntimeError("DEMO_PASSWORD must be a real secret of at least 12 characters")
     platform = env["SIGNALWORX_URL"].rstrip("/")
     public = (env.get("PUBLIC_URL") or f"https://{env['RAILWAY_PUBLIC_DOMAIN']}").rstrip("/")
-    tenant = env.get("DEMO_TENANT") or "demo-fleet"
-    # One variable to keep: the key SignalWorx signs in to these APIs with is derived from it.
+    # One variable to keep: the key these APIs ask for is derived from it.
     api_key = hmac.new(password.encode(), b"fleetdesk-connector", hashlib.sha256).hexdigest()
     book = Book()
-    link = {"status": "not set up", "source_key": "", "log": []}
-    setting_up = threading.Lock()
-    app = FastAPI(title="FleetDesk", docs_url=None, redoc_url=None)
-    app.state.book, app.state.link = book, link
-
-    def connect(attempts: int = 1):
-        if not setting_up.acquire(blocking=False):
-            return
-        try:
-            for number in range(attempts):
-                link.update(status="setting up", log=[])
-                try:
-                    link["source_key"] = setup.run(platform, tenant, password, public, api_key, note)
-                    link["status"] = "ready"
-                    break
-                except (setup.SetupFailed, httpx.HTTPError) as error:
-                    log.warning("setup did not finish: %s", error)
-                    link.update(status="failed")
-                    link["log"].append(str(error))
-                if number + 1 < attempts:
-                    time.sleep(30)
-        finally:
-            setting_up.release()
-
-    def note(text: str):
-        log.warning("setup: %s", text)  # warnings, so it shows in the host's log without extra configuration
-        link["log"].append(text)
-
-    app.state.connect = connect
-
-    def start(attempts: int):
-        threading.Thread(target=connect, args=(attempts,), daemon=True).start()
-
-    if env.get("SETUP_ON_START", "1") == "1":
-        @app.on_event("startup")
-        def on_start():
-            start(10)
-            if env.get("REHEARSE_ON_START") == "1":
-                threading.Thread(target=rehearsal, args=(True,), daemon=True).start()
-
-    practising = threading.Lock()
-    link["rehearsal"] = []
-
-    def rehearsal(wait: bool = False):
-        for _ in range(120 if wait else 0):
-            if link["status"] == "ready":
-                break
-            time.sleep(5)
-        if link["status"] != "ready" or not practising.acquire(blocking=False):
-            return
-
-        def say(text: str):
-            log.warning("rehearsal: %s", text)
-            link["rehearsal"].append(text)
-
-        def send(path: str):
-            kind, subject = path.split("/")
-            {"quote": submit_quote, "breakdown": breakdown, "repaired": repaired}[kind](subject)
-
-        try:
-            link["rehearsal"].clear()
-            good = rehearse.run(platform, tenant, password, book, send, say)
-            say("all journeys passed" if good else "some journeys did not go as expected")
-            reset()
-        except Exception as error:  # a rehearsal must say why it stopped
-            log.exception("rehearsal stopped")
-            link["rehearsal"].append(f"stopped: {error}")
-        finally:
-            practising.release()
-
-    app.state.rehearsal = rehearsal
+    # The sender's key SignalWorx gave this application. Typed in on screen, or set on the server.
+    link = {"key": env.get("SIGNALWORX_EVENT_KEY") or ""}
+    app = FastAPI(title="FleetDesk", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.book = book
 
     # ---- the applications' APIs, which SignalWorx calls ----
 
@@ -174,29 +105,30 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
     guarded = [Depends(system)]
 
-    @app.get("/api/quotes/{quote_id}", dependencies=guarded)
+    @app.get("/api/quotes/{quote_id}", dependencies=guarded, operation_id="get_quote",
+             summary="A workshop quote, with the class of the vehicle")
     def get_quote(quote_id: str):
         quote = quote_of(quote_id)
         return {"quote_id": quote_id, "vehicle_class": vehicle_of(quote["vehicle_id"])["class"], **quote}
 
-    @app.get("/api/vehicles/{vehicle_id}", dependencies=guarded)
+    @app.get("/api/vehicles/{vehicle_id}", dependencies=guarded, operation_id="get_vehicle",
+             summary="A vehicle, its lease and its recent work")
     def get_vehicle(vehicle_id: str):
         return {"vehicle_id": vehicle_id, **vehicle_of(vehicle_id)}
 
-    @app.post("/api/quotes/{quote_id}/authorise", dependencies=guarded)
-    def authorise(quote_id: str, body: Amount, idempotency_key: str = Header(default="")):
+    @app.post("/api/quotes/{quote_id}/authorise", dependencies=guarded, operation_id="authorise_repair",
+              summary="Authorise the workshop to do the work")
+    def authorise(quote_id: str, idempotency_key: str = Header(default="")):
         def act():
             quote = quote_of(quote_id)
-            # SignalWorx's rules looked at these two values, so they are checked against our own record.
-            if body.amount != quote["amount"] or body.vehicle_class != vehicle_of(quote["vehicle_id"])["class"]:
-                raise HTTPException(409, "the amount or vehicle class does not match the quote")
             quote.update(status="authorised", authorisation=f"AUTH-{quote_id}")
             book.note("SignalWorx", f"Authorised {quote_id}: {quote['work']}, {quote['amount']:,.0f}")
             return {"quote_id": quote_id, "status": "authorised", "reference": quote["authorisation"]}
 
         return once(idempotency_key, act)
 
-    @app.post("/api/quotes/{quote_id}/query", dependencies=guarded)
+    @app.post("/api/quotes/{quote_id}/query", dependencies=guarded, operation_id="query_quote",
+              summary="Send a quote back to the workshop with a reason")
     def query(quote_id: str, body: Reason, idempotency_key: str = Header(default="")):
         def act():
             quote_of(quote_id).update(status="sent back", reason=body.reason)
@@ -205,7 +137,7 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
         return once(idempotency_key, act)
 
-    @app.post("/api/roadside", dependencies=guarded)
+    @app.post("/api/roadside", dependencies=guarded, operation_id="book_roadside", summary="Send roadside help")
     def roadside(body: Roadside, idempotency_key: str = Header(default="")):
         def act():
             vehicle_of(body.vehicle_id)
@@ -215,23 +147,25 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
         return once(idempotency_key, act)
 
-    @app.get("/api/hire/options", dependencies=guarded)
+    @app.get("/api/hire/options", dependencies=guarded, operation_id="find_hire",
+             summary="The replacement vehicle on offer and what it costs")
     def hire_options(vehicle_id: str = Query()):
         return HIRE[vehicle_of(vehicle_id)["class"]]
 
-    @app.post("/api/hire", dependencies=guarded)
+    @app.post("/api/hire", dependencies=guarded, operation_id="book_hire", summary="Book a replacement vehicle")
     def book_hire(body: Booking, idempotency_key: str = Header(default="")):
         def act():
             option = HIRE[vehicle_of(body.vehicle_id)["class"]]
-            if (body.option_id, body.total) != (option["option_id"], option["total"]):
-                raise HTTPException(409, "the option or total does not match what was offered")
+            if body.option_id != option["option_id"]:
+                raise HTTPException(409, "that option is not on offer for this vehicle")
             book.hires[body.vehicle_id] = {**option, "status": "booked"}
             book.note("SignalWorx", f"Booked {option['vehicle']} for {body.vehicle_id}, {option['total']:,.0f}")
             return book.hires[body.vehicle_id]
 
         return once(idempotency_key, act)
 
-    @app.post("/api/hire/end", dependencies=guarded)
+    @app.post("/api/hire/end", dependencies=guarded, operation_id="end_hire",
+              summary="End the replacement hire")
     def end_hire(body: Vehicle, idempotency_key: str = Header(default="")):
         def act():
             vehicle_of(body.vehicle_id)
@@ -243,7 +177,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
         return once(idempotency_key, act)
 
-    @app.post("/api/messages", dependencies=guarded)
+    @app.post("/api/messages", dependencies=guarded, operation_id="send_message",
+              summary="Send a message to the customer or driver")
     def message(body: Message, idempotency_key: str = Header(default="")):
         def act():
             vehicle = vehicle_of(body.vehicle_id)
@@ -254,7 +189,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
         return once(idempotency_key, act)
 
-    @app.post("/finance/purchase-orders", dependencies=guarded)
+    @app.post("/finance/purchase-orders", dependencies=guarded, operation_id="create_purchase_order",
+              summary="Raise a purchase order for authorised work")
     def purchase_order(body: Order, idempotency_key: str = Header(default="")):
         def act():
             quote = quote_of(body.quote_id)
@@ -270,7 +206,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
         return once(idempotency_key, act)
 
-    @app.post("/finance/invoices", dependencies=guarded)
+    @app.post("/finance/invoices", dependencies=guarded, operation_id="raise_invoice",
+              summary="Invoice the customer for a finished breakdown")
     def invoice(body: Vehicle, idempotency_key: str = Header(default="")):
         def act():
             vehicle = vehicle_of(body.vehicle_id)
@@ -298,11 +235,11 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
     def publish(type_: str, subject: str, data: dict) -> dict:
         """What a business application does when something happens: tell SignalWorx."""
-        if link["status"] != "ready":
-            raise HTTPException(409, "FleetDesk is not connected to SignalWorx yet")
+        if not link["key"]:
+            raise HTTPException(409, "give FleetDesk a SignalWorx sender's key first, under Connection")
         body = {"id": uuid.uuid4().hex, "type": type_, "subject": subject, "data": data}
         try:
-            reply = httpx.post(f"{platform}/v1/events", json=body, headers={"x-api-key": link["source_key"]},
+            reply = httpx.post(f"{platform}/v1/events", json=body, headers={"x-api-key": link["key"]},
                                timeout=30)
         except httpx.HTTPError as error:
             raise HTTPException(502, "SignalWorx could not be reached") from error
@@ -321,9 +258,30 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
     @app.get("/ui/state", dependencies=shown)
     def state():
-        return {**book.state(), "link": {"status": link["status"], "log": link["log"][-6:]},
-                "rehearsal": link["rehearsal"],
-                "studio": f"{platform}/studio/", "tenant": tenant}
+        return {**book.state(), "connected": bool(link["key"]), "studio": f"{platform}/studio/", "address": public}
+
+    # What an administrator needs to connect these applications in the Studio.
+
+    @app.get("/ui/api-key", dependencies=shown, response_class=PlainTextResponse)
+    def show_api_key():
+        return api_key
+
+    @app.get("/ui/openapi/{system_name}", dependencies=shown)
+    def description(system_name: str):
+        prefix = {"fleetdesk": "/api/", "financehub": "/finance/"}.get(system_name)
+        if not prefix:
+            raise HTTPException(404, "no such system")
+        return get_openapi(title=system_name, version="1",
+                           routes=[r for r in app.routes if getattr(r, "path", "").startswith(prefix)])
+
+    @app.get("/ui/policy", dependencies=shown, response_class=PlainTextResponse)
+    def policy():
+        return POLICY.read_text(encoding="utf-8")
+
+    @app.post("/ui/event-key", dependencies=shown)
+    def event_key(body: EventKey):
+        link["key"] = body.key.strip()
+        return {"connected": bool(link["key"])}
 
     @app.post("/ui/quotes/{quote_id}", dependencies=shown)
     def submit_quote(quote_id: str):
@@ -347,20 +305,6 @@ def create_app(settings: dict | None = None) -> FastAPI:
     @app.post("/ui/reset", dependencies=shown)
     def reset():
         book.reset()
-        try:
-            setup.close_cases(platform, tenant, password)
-        except (setup.SetupFailed, httpx.HTTPError) as error:
-            log.warning("cases were not closed: %s", error)
         return {"status": "reset"}
-
-    @app.post("/ui/rehearse", dependencies=shown, status_code=202)
-    def practise():
-        threading.Thread(target=rehearsal, daemon=True).start()
-        return {"status": "rehearsing"}
-
-    @app.post("/ui/setup", dependencies=shown, status_code=202)
-    def again():
-        start(1)
-        return {"status": "setting up"}
 
     return app

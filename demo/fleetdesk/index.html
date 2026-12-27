@@ -30,35 +30,46 @@
   .pill.failed { background:#fbe0dd; }
   #error { color:#b3261e; }
   a { color:var(--accent); }
+  summary { cursor:pointer; }
+  input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:7px; min-width:280px; }
 </style>
 </head>
 <body>
 <header>
   <h1>FleetDesk</h1><span>Fleet operations system (demo, made-up data)</span>
   <span class="grow"></span>
-  <span>SignalWorx: <span id="link" class="pill">…</span></span>
+  <span>Events to SignalWorx: <span id="link" class="pill">…</span></span>
   <a id="studio" target="_blank" rel="noopener">Open SignalWorx Studio</a>
-  <button class="plain" data-post="/ui/setup">Reconnect</button>
-  <button class="plain" data-post="/ui/rehearse">Rehearse</button>
-  <button class="plain" data-post="/ui/reset">Reset demo</button>
+  <button class="plain" data-post="/ui/reset">Reset data</button>
 </header>
 <main>
   <p id="error"></p>
-  <p id="log" style="color:var(--quiet)"></p>
-  <p id="rehearsal" style="white-space:pre-line"></p>
-  <h2>Journeys</h2>
+  <details class="card">
+    <summary><b>Connection</b> — what an administrator needs to connect these systems in SignalWorx Studio</summary>
+    <p>Address of both systems: <code id="address"></code></p>
+    <p>Sign-in: bearer token. <button class="plain" data-copy="/ui/api-key">Copy the API key</button></p>
+    <p>API descriptions (OpenAPI):
+      <button class="plain" data-copy="/ui/openapi/fleetdesk">Copy FleetDesk's</button>
+      <button class="plain" data-copy="/ui/openapi/financehub">Copy FinanceHub's</button></p>
+    <p>Company document: <a href="/ui/policy" download="maintenance-policy.md">Download the maintenance policy</a></p>
+    <p>To report events, FleetDesk needs a sender's key from SignalWorx (Events and processes):
+      <input id="key" type="password" autocomplete="off" aria-label="Sender's key" placeholder="paste the key">
+      <button id="save-key">Save key</button></p>
+    <p id="copied"></p>
+  </details>
+  <h2>Things that happen in the business</h2>
   <div class="journeys">
-    <div class="card"><h3>1. Routine repair</h3>
-      <p>A light van's brake quote, 480. Within the rules, so it is authorised and a purchase order raised with no person.</p>
-      <button data-post="/ui/quotes/Q-1001">Submit quote Q-1001</button></div>
-    <div class="card"><h3>2. Repeat work caught</h3>
-      <p>A battery replaced two months ago is quoted again. The agent applies the maintenance policy and sends it back.</p>
-      <button data-post="/ui/quotes/Q-1002">Submit quote Q-1002</button></div>
-    <div class="card"><h3>3. Large repair, a person decides</h3>
-      <p>A truck clutch, 4,200. It waits in the SignalWorx inbox. Approve it and watch the authorisation and order arrive here.</p>
+    <div class="card"><h3>Truck repair quoted</h3>
+      <p>Freight Diesel quotes 4,200 to replace a heavy truck's clutch.</p>
       <button data-post="/ui/quotes/Q-1003">Submit quote Q-1003</button></div>
-    <div class="card"><h3>4. Breakdown to invoice</h3>
-      <p>A truck stops on the motorway. Agents work as a team; the hire and the invoice wait for a person.</p>
+    <div class="card"><h3>Van repair quoted</h3>
+      <p>A workshop quotes 480 for a light van's brake pads.</p>
+      <button data-post="/ui/quotes/Q-1001">Submit quote Q-1001</button></div>
+    <div class="card"><h3>Battery quoted again</h3>
+      <p>A battery replaced two months ago is quoted again, 320.</p>
+      <button data-post="/ui/quotes/Q-1002">Submit quote Q-1002</button></div>
+    <div class="card"><h3>Breakdown</h3>
+      <p>A truck stops on the motorway; later its repair is completed.</p>
       <button data-post="/ui/breakdown/VH-301">Report breakdown</button>
       <button class="plain" data-post="/ui/repaired/VH-301">Repair completed</button></div>
   </div>
@@ -90,18 +101,29 @@ function rows(id, list, empty) {
 }
 async function refresh() {
   const s = await (await fetch("/ui/state")).json();
-  $("link").textContent = s.link.status; $("link").className = "pill " + s.link.status;
-  $("log").textContent = s.link.status === "ready" ? `Sign in to the Studio with organisation ${s.tenant}.` : s.link.log.join(" · ");
+  $("link").textContent = s.connected ? "key saved" : "not connected"; $("link").className = "pill " + (s.connected ? "ready" : "");
+  $("address").textContent = s.address;
   $("studio").href = s.studio;
-  $("rehearsal").textContent = s.rehearsal.length ? "Rehearsal (approves for you, then resets):\n" + s.rehearsal.join("\n") : "";
   rows("quotes", Object.entries(s.quotes).map(([id, q]) => [id, q.vehicle_id, q.work, q.amount.toLocaleString(), {pill: q.status, note: q.reason}]), "No quotes");
   const off = [...new Set([...Object.keys(s.roadside), ...Object.keys(s.hires)])];
   rows("road", off.map((v) => [v, s.roadside[v]?.booking, s.hires[v] ? `${s.hires[v].vehicle} (${s.hires[v].status})` : ""]), "Every vehicle is on the road");
   rows("messages", s.messages.map((m) => [`${m.audience}, ${m.customer}`, m.vehicle_id, m.text]), "No messages");
   rows("finance", [...s.purchase_orders.map((o) => [o.number, `${o.quote_id}, ${o.workshop}`, o.amount.toLocaleString()]), ...s.invoices.map((i) => [i.number, `${i.vehicle_id}, ${i.customer}`, i.amount.toLocaleString()])], "Nothing raised");
-  rows("activity", s.activity.map((a) => [new Date(a.at).toLocaleTimeString(), a.who, a.text]), "Nothing yet. Start a journey above.");
+  rows("activity", s.activity.map((a) => [new Date(a.at).toLocaleTimeString(), a.who, a.text]), "Nothing has happened yet.");
 }
+async function copy(path) {
+  const text = await (await fetch(path)).text();
+  await navigator.clipboard.writeText(text);
+  $("copied").textContent = "Copied.";
+}
+$("save-key").addEventListener("click", async () => {
+  await fetch("/ui/event-key", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({key: $("key").value})});
+  $("key").value = "";
+  await refresh();
+});
 document.addEventListener("click", async (event) => {
+  const copier = event.target.closest("button[data-copy]");
+  if (copier) return copy(copier.dataset.copy);
   const button = event.target.closest("button[data-post]");
   if (!button) return;
   button.disabled = true; $("error").textContent = "";
