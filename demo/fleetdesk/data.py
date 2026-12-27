@@ -35,8 +35,6 @@ QUOTES = {
     "Q-1006": {"vehicle_id": "VH-103", "workshop": "Quick Stop Motors", "work": "brake pad replacement",
                "amount": 1450.0, "notes": "Pads worn."},
 }
-# The insurer approves a claim up to this by itself; above it, its assessor decides.
-COVER = {"light": 2000.0, "heavy": 6000.0}
 BAYS = 2
 REPAIR_DAYS = 2
 HIRE = {
@@ -53,7 +51,9 @@ class Book:
     def reset(self):
         with self.lock:
             self.vehicles = copy.deepcopy(VEHICLES)
-            self.quotes = {k: {**v, "status": "not submitted", "insurance": "none", "yard": "none"}
+            self.quotes = {k: {**v, "odometer": VEHICLES[v["vehicle_id"]]["odometer"],
+                               "parts_in_stock": "no" if k == "Q-1004" else "yes",
+                               "status": "not submitted", "insurance": "none", "yard": "none"}
                            for k, v in QUOTES.items()}
             # The repair yard. One bay is already taken, so only one more vehicle fits today.
             today = date.today()

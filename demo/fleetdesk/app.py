@@ -24,11 +24,12 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from .data import COVER, HIRE, REPAIR_DAYS, Book
+from .data import HIRE, REPAIR_DAYS, Book
+from .history import as_csv
 
 log = logging.getLogger("fleetdesk")
 PAGE = Path(__file__).with_name("index.html")
-POLICY = Path(__file__).with_name("maintenance-policy.md")
+POLICIES = ("maintenance-policy.md", "repair-approval-policy.md", "insurance-claims-policy.md")
 
 
 class Reason(BaseModel):
@@ -51,11 +52,18 @@ class Claim(BaseModel):
 
 class BayBooking(BaseModel):
     quote_id: str
+    expected_days: int = Field(REPAIR_DAYS, ge=1, le=30, description="How long the repair should hold the bay")
+
+
+class Referral(BaseModel):
+    quote_id: str
+    reason: str = Field(max_length=2000)
 
 
 class Reservation(BaseModel):
     quote_id: str
     from_date: str = Field(description="The first day the bay is wanted, as YYYY-MM-DD")
+    expected_days: int = Field(REPAIR_DAYS, ge=1, le=30, description="How long the repair should hold the bay")
 
 
 class CustomerMessage(BaseModel):
@@ -287,10 +295,10 @@ def create_app(settings: dict | None = None) -> FastAPI:
             next_in_line = yard["waiting"] and yard["waiting"][0]["quote_id"] == body.quote_id
             if not (yard["bays_free"] >= 1 if next_in_line else yard["available_today"] >= 1):
                 raise HTTPException(409, f"no bay is free; the earliest slot is {yard['earliest_slot']}")
-            until = (date.today() + timedelta(days=REPAIR_DAYS)).isoformat()
+            until = (date.today() + timedelta(days=body.expected_days)).isoformat()
             book.bookings[body.quote_id] = {"vehicle_id": quote["vehicle_id"], "status": "booked", "until": until}
             quote["yard"] = "booked today"
-            book.note("Yard", f"Bay booked for {quote['vehicle_id']} ({body.quote_id})")
+            book.note("Yard", f"Bay booked for {quote['vehicle_id']} ({body.quote_id}), {body.expected_days} days")
             return {"quote_id": body.quote_id, "status": "booked", "vehicle_id": quote["vehicle_id"], "until": until}
 
         return once(idempotency_key, act)
@@ -309,26 +317,58 @@ def create_app(settings: dict | None = None) -> FastAPI:
             if not booking and body.from_date < yard["earliest_slot"]:
                 raise HTTPException(409, f"the earliest slot is {yard['earliest_slot']}")
             book.bookings[body.quote_id] = {"vehicle_id": quote["vehicle_id"], "status": "waiting",
-                                            "from": body.from_date}
+                                            "from": body.from_date, "expected_days": body.expected_days}
             quote["yard"] = f"waiting, from {body.from_date}"
             book.note("Yard", f"Reserved {body.from_date} for {quote['vehicle_id']} ({body.quote_id})")
             return {"quote_id": body.quote_id, "status": "waiting", "from": body.from_date}
 
         return once(idempotency_key, act)
 
+    def claim_of(quote_id: str) -> dict:
+        quote = quote_of(quote_id)
+        if quote["insurance"] == "none":
+            raise HTTPException(404, "no claim has been filed for that")
+        return quote
+
+    @app.get("/insurer/claims/{quote_id}", dependencies=guarded, operation_id="get_claim",
+             summary="A claim: its amount, the class of vehicle and where it stands")
+    def get_claim(quote_id: str):
+        quote = claim_of(quote_id)
+        return {"quote_id": quote_id, "amount": quote["amount"], "work": quote["work"], "claim": quote["insurance"],
+                "vehicle_class": vehicle_of(quote["vehicle_id"])["class"]}
+
     @app.post("/insurer/claims", dependencies=guarded, operation_id="submit_claim",
-              summary="Claim an authorised repair on the vehicle's insurance")
+              summary="File a claim for an authorised repair on the vehicle's insurance")
     def submit_claim(body: Claim, idempotency_key: str = Header(default="")):
         def act():
             quote = quote_of(body.quote_id)
             if quote["status"] != "authorised":
                 raise HTTPException(409, "only authorised work can be claimed")
             if quote["insurance"] == "none":
-                if quote["amount"] <= COVER[vehicle_of(quote["vehicle_id"])["class"]]:
-                    insurance_approved(body.quote_id)
-                else:
-                    quote["insurance"] = "with assessor"
-                    book.note("InsureCo", f"{body.quote_id} is above cover; an assessor will decide")
+                quote["insurance"] = "filed"
+                book.note("InsureCo", f"Claim filed for {body.quote_id}")
+            return {"quote_id": body.quote_id, "claim": quote["insurance"]}
+
+        return once(idempotency_key, act)
+
+    @app.post("/insurer/claims/{quote_id}/approve", dependencies=guarded, operation_id="approve_claim",
+              summary="Approve a filed claim under the claims policy")
+    def approve_claim(quote_id: str, idempotency_key: str = Header(default="")):
+        def act():
+            if claim_of(quote_id)["insurance"] == "filed":
+                insurance_approved(quote_id)
+            return {"quote_id": quote_id, "claim": quote_of(quote_id)["insurance"]}
+
+        return once(idempotency_key, act)
+
+    @app.post("/insurer/claims/refer", dependencies=guarded, operation_id="refer_claim",
+              summary="Refer a filed claim to the insurer's assessor")
+    def refer_claim(body: Referral, idempotency_key: str = Header(default="")):
+        def act():
+            quote = claim_of(body.quote_id)
+            if quote["insurance"] == "filed":
+                quote["insurance"] = "with assessor"
+                book.note("InsureCo", f"{body.quote_id} referred to an assessor: {body.reason}")
             return {"quote_id": body.quote_id, "claim": quote["insurance"]}
 
         return once(idempotency_key, act)
@@ -388,9 +428,15 @@ def create_app(settings: dict | None = None) -> FastAPI:
         return get_openapi(title=system_name, version="1",
                            routes=[r for r in app.routes if getattr(r, "path", "").startswith(prefix)])
 
-    @app.get("/ui/policy", dependencies=shown, response_class=PlainTextResponse)
-    def policy():
-        return POLICY.read_text(encoding="utf-8")
+    @app.get("/ui/policies/{name}", dependencies=shown, response_class=PlainTextResponse)
+    def policy(name: str):
+        if name not in POLICIES:
+            raise HTTPException(404, "no such document")
+        return Path(__file__).with_name(name).read_text(encoding="utf-8")
+
+    @app.get("/ui/repair-history.csv", dependencies=shown, response_class=PlainTextResponse)
+    def history():
+        return PlainTextResponse(as_csv(), media_type="text/csv")
 
     @app.post("/ui/event-key", dependencies=shown)
     def event_key(body: EventKey):

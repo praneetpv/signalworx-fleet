@@ -53,7 +53,12 @@
       <button class="plain" data-copy="/ui/openapi/fleetdesk">Copy FleetDesk's</button>
       <button class="plain" data-copy="/ui/openapi/financehub">Copy FinanceHub's</button>
       <button class="plain" data-copy="/ui/openapi/insureco">Copy InsureCo's</button></p>
-    <p>Company document: <a href="/ui/policy" download="maintenance-policy.md">Download the maintenance policy</a></p>
+    <p>Company documents:
+      <a href="/ui/policies/maintenance-policy.md" download>Maintenance policy</a>,
+      <a href="/ui/policies/repair-approval-policy.md" download>Repair approval policy</a>,
+      <a href="/ui/policies/insurance-claims-policy.md" download>Insurance claims policy</a></p>
+    <p>Past repairs, for training the yard's repair-time model:
+      <a href="/ui/repair-history.csv" download>repair-history.csv</a></p>
     <p>To report events, FleetDesk needs a sender's key from SignalWorx (Events and processes):
       <input id="key" type="password" autocomplete="off" aria-label="Sender's key" placeholder="paste the key">
       <button id="save-key">Save key</button></p>
