@@ -66,6 +66,8 @@ class Order(BaseModel):
 def create_app(settings: dict | None = None) -> FastAPI:
     env = settings or os.environ
     password = env["DEMO_PASSWORD"]
+    if len(password) < 12 or "{" in password:  # an unfilled template is public knowledge, not a secret
+        raise RuntimeError("DEMO_PASSWORD must be a real secret of at least 12 characters")
     platform = env["SIGNALWORX_URL"].rstrip("/")
     public = (env.get("PUBLIC_URL") or f"https://{env['RAILWAY_PUBLIC_DOMAIN']}").rstrip("/")
     tenant = env.get("DEMO_TENANT") or "demo-fleet"
