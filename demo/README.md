@@ -1,8 +1,8 @@
 # FleetDesk demo
 
 FleetDesk is a made-up fleet company's own system, with its repair yard, a finance application
-(FinanceHub) and an insurer (InsureCo). They have screens and APIs and know nothing about
-SignalWorx. All four are served by one demo program. **Nothing is configured by script**: you
+(FinanceHub), an insurer (InsureCo) and a parts supplier (PartsHub, an MCP server). They have
+screens and APIs and know nothing about SignalWorx. All of these are served by one demo program. **Nothing is configured by script**: you
 configure SignalWorx in the Studio in front of the customer, then make something happen in FleetDesk.
 
 You need two browser windows, or one normal and one private, so two people can be signed in.
@@ -25,6 +25,8 @@ at the business's records and the company policy, and choose. Your rules say wha
 | Workshop sends the report | A quote that was sent back is judged again | As for any quote |
 | Assessor declines | Customer told; nothing goes to the yard | No |
 | Send message (any words) | Answered from the records; replacement arranged if needed | Replacement above 500 |
+| Bay sensor: Bay empty | The reading travels through the IoT gateway; if the records still show a vehicle, releasing the bay is proposed | Yes |
+| (a repair needing a part not in stock is authorised) | The supplier's stock is checked over MCP and an order proposed | Yes |
 
 The yard has two bays and one is already taken. The breakdown journey on FleetDesk's screen does
 not have a run sheet.
@@ -63,7 +65,8 @@ In FleetDesk open **Connection**. In the Studio, **Business systems**, **Connect
 - Credential: **Copy the API key** in FleetDesk, paste.
 - **Copy FleetDesk's** API description, paste it in the import box, **Import**.
 - Remove every operation except `get_quote`, `authorise_repair`, `query_quote`, `get_yard`,
-  `book_bay`, `reserve_slot`, `send_message`, `get_vehicle`, `find_hire` and `book_hire`.
+  `book_bay`, `reserve_slot`, `send_message`, `get_vehicle`, `find_hire`, `book_hire` and
+  `release_bay`.
 - Under `authorise_repair`, in **Facts for rules, read from this system**, type:
 
 ```
@@ -256,6 +259,74 @@ Press **Reset data**. As `alex`, write the rule `repair-limit` again with When `
 as `priya`, publish it. Press **Submit quote Q-1003**: from quote to booked bay with nobody asked.
 No code changed, nothing was restarted.
 
+### 15. A sensor in the yard (IoT, through the EdgeRelay gateway)
+
+The bay sensors are simulated by buttons; the gateway and everything after it are real.
+
+**Set up the gateway once** (before the meeting). Sign in to EdgeRelay with the `ADMIN_TOKEN` of
+the `edgerelay` service. In the Studio, **Events and processes**, **Senders**: add `edgerelay` and
+copy its key.
+
+1. EdgeRelay **Tenants**, **New tenant**: id `yard`, name `Repair yard`.
+2. **Sources**, **New source**: tenant `yard`, name `bay-sensors`, adapter `http_webhook`.
+   **Create**, copy the ingest key and note the address it shows (`/ingest/...`).
+3. **Destinations**, **New destination**: name `signalworx`, mode push, URL
+   `https://signalworx-production.up.railway.app/v1/events`, credentials (with the sender's key):
+
+```
+{"type": "header", "name": "X-API-Key", "value": "PASTE THE SENDER'S KEY"}
+```
+
+4. **Routes**, **New route** from `bay-sensors` to `signalworx`, mapping:
+
+```
+{"static": {"type": "yard.bay.reading"},
+ "fields": {"id": "event_id", "subject": "payload.bay", "time": "ts",
+            "data.bay": "payload.bay", "data.occupied": "payload.occupied"}}
+```
+
+5. In FleetDesk, under **Connection**, give the gateway's full ingest address
+   (`https://<edgerelay address>/ingest/...`) and the ingest key, and **Save gateway**.
+
+**In the meeting.** As `alex`, create the agent `bay-monitor` (purpose `Keep the yard's records
+true to what the bay sensors see`, tools `get_yard` and `release_bay`), test, submit; `priya`
+publishes. Instructions:
+
+```
+A bay sensor has reported. Compare it with what the yard records show now. If the sensor says the bay is empty and the records show a vehicle in that bay, release the bay, saying why. If the records already show it free, do nothing. Never treat one reading as proof: a person decides.
+```
+
+**Events and processes**, **Add a route**: event type `yard.bay.reading`, agent `bay-monitor`,
+only when `occupied == False`, keep the latest reading as `bay`, no case.
+
+Press **Reset data**. The records show a vehicle in bay A. Press the sensor's **Vehicle present**:
+the reading arrives and no model is called. Press **Bay empty**: `priya` finds a card in the
+**Inbox**. Approve it and the bay is freed in FleetDesk. If a vehicle is waiting, `yard-planner`
+now calls it in (step 7's `yard.bay.freed` route). EdgeRelay **Deliveries** shows each reading.
+
+### 16. A part from another company, over MCP
+
+PartsHub offers its stock and ordering as an MCP server.
+
+1. `alex`: **Business systems**, **Connect a system**: name `partshub`, kind **MCP server**, server
+   address as FleetDesk's **Connection** shows it, sign-in **Bearer token**, the same API key.
+   **Ask the server what it offers**: nobody typed the two tools in. `check_stock` only reads,
+   `order_part` changes data. **Save draft**; `priya` reviews and publishes.
+2. Create the agent `parts-coordinator` (purpose `Get the parts a repair needs`, tools
+   `check_stock`, `order_part`, `get_quote` and `send_message`), test, submit; `priya` publishes.
+   Instructions:
+
+```
+An authorised repair needs a part we do not have. Read the quote, check the supplier's stock, and order one if it is there. Tell the customer the delivery time only after the order has really been placed. If the supplier has none, say so.
+```
+
+3. **Add a route**: event type `parts.required`, agent `parts-coordinator`, case `repair`.
+
+Press **Reset data**, **Submit quote Q-1004** (its part is not in stock) and approve the
+authorisation. A second card asks to approve the order, with the part and quantity. Approve: the
+order appears in FleetDesk under PartsHub. No rule was written for ordering, so a person is always
+asked. Open **Cases**, `repair: Q-1004`, to show the MCP calls beside the others.
+
 ## Change it in front of them
 
 Everything the agents and rules go by is a file the customer can open, edit and load again. Download
@@ -273,8 +344,10 @@ AI may do. A sentence taken out of a policy does not remove its rule: withdraw o
 ## Worth knowing
 
 - With real models the wording of an agent's answer differs from run to run. The rules do not.
-- FleetDesk keeps its data and the sender's key in memory. A redeploy loses both: add the sender
-  again, or set `SIGNALWORX_EVENT_KEY` on the `fleetdesk` service.
+- FleetDesk keeps its data, the sender's key and the gateway's address in memory. A redeploy loses
+  them: enter them again, or set `SIGNALWORX_EVENT_KEY`, `SENSOR_GATEWAY_URL` and
+  `SENSOR_GATEWAY_KEY` on the `fleetdesk` service.
+- The sensors, the supplier and the yard are made up. No physical sensor has been connected.
 - To run the demo again from nothing, use a new organisation id.
 
 ## Run it yourself, and tests

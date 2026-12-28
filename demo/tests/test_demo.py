@@ -17,6 +17,7 @@ import httpx
 import pytest
 import uvicorn
 from cryptography.fernet import Fernet
+from fastapi import FastAPI, Header
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from signalworx.api.app import create_app as create_platform
 from signalworx.config import Settings
@@ -162,6 +163,30 @@ def _yard_planner(said, results):
     return _done(answer="planned")
 
 
+def _bay_monitor(said, results):
+    if not (found := re.search(r"""['"]bay['"]: ['"](\w)['"]""", said)):
+        return _done(answer="no bay")
+    bay = found.group(1)
+    if not results:
+        return "fleetdesk.get_yard", {}
+    if len(results) == 1 and any(b.get("bay") == bay and b["status"] == "in yard"
+                                 for b in results[0]["data"]["holding_a_bay"]):
+        return "fleetdesk.release_bay", {"bay": bay}
+    return _done(answer="checked")
+
+
+def _parts_coordinator(said, results):
+    if not (found := re.search(r"Q-\d+", said)):
+        return _done(answer="no quote")
+    quote_id = found.group(0)
+    if not results:
+        return "partshub.check_stock", {"part": "gearbox"}
+    if len(results) == 1:
+        assert results[0]["data"]["in_stock"] >= 1, results[0]
+        return "partshub.order_part", {"quote_id": quote_id, "part": "gearbox", "quantity": 1}
+    return _done(answer="ordered")
+
+
 def _port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -210,6 +235,8 @@ def demo(tmp_path_factory):
     service.gateway.stubs["insurance-officer"] = Script(_insurance_officer)
     service.gateway.stubs["yard-planner"] = Script(_yard_planner)
     service.gateway.stubs["customer-care"] = Script(_customer_care)
+    service.gateway.stubs["bay-monitor"] = Script(_bay_monitor)
+    service.gateway.stubs["parts-coordinator"] = Script(_parts_coordinator)
     # A new organisation: two people, and nothing configured.
     service.customers.add("acme-fleet", "Acme Fleet", by="test")
     for name, extra in {"builder": ["data-analyst"], "checker": ["publisher", "connector-publisher", "rule-publisher",
@@ -247,7 +274,8 @@ def agent(builder, checker, name, purpose, instructions, tools, **more):
 
 SYSTEMS = {
     "fleetdesk": ("fleetdesk", ("get_quote", "authorise_repair", "query_quote", "get_yard", "book_bay",
-                                "reserve_slot", "send_message", "get_vehicle", "find_hire", "book_hire")),
+                                "reserve_slot", "send_message", "get_vehicle", "find_hire",
+                                "book_hire", "release_bay")),
     "finance": ("financehub", ("create_purchase_order",)),
     "insureco": ("insureco", ("get_claim", "submit_claim", "approve_claim", "refer_claim")),
 }
@@ -497,6 +525,82 @@ def test_changed_training_data_changes_the_prediction(demo):
     assert run["pending"]["calls"][0]["facts"]["repair_days"] > 5
 
 
+def _gateway(platform_url, key):
+    """Stands in for the IoT gateway: takes a sensor's reading and passes it on as an event."""
+    app = FastAPI()
+
+    @app.post("/ingest/sensors", status_code=202)
+    def ingest(reading: dict, x_api_key: str = Header()):
+        assert x_api_key == "sensor-key"
+        httpx.post(f"{platform_url}/v1/events", headers={"x-api-key": key}, timeout=30, json={
+            "id": reading["id"], "type": "yard.bay.reading", "subject": reading["bay"],
+            "time": reading["taken_at"],
+            "data": {"bay": reading["bay"], "occupied": reading["occupied"]}}).raise_for_status()
+        return {}
+
+    return app
+
+
+def pending(checker, agent_name):
+    return [r for r in waiting(checker) if r["agent"] == agent_name]
+
+
+def test_a_bay_sensor_disagrees_with_the_records(demo):
+    screen, builder, checker, _ = demo
+    screen.post("/ui/reset")
+    platform_url = str(builder.http.base_url).rstrip("/")
+    key = builder("POST", "/v1/sources", json={"name": "bay-sensors"})["key"]
+    port = _port()
+    server = _serve(_gateway(platform_url, key), port)
+    assert screen.post("/ui/sensor/A/empty").status_code == 409  # nothing to send it to yet
+    assert screen.post("/ui/sensor-gateway", json={"url": f"http://127.0.0.1:{port}/ingest/sensors",
+                                                   "key": "sensor-key"}).status_code == 200
+
+    agent(builder, checker, "bay-monitor", "Check a bay sensor against the yard's records",
+          "If a sensor says a bay is empty and the records show a vehicle in it, release the bay.",
+          ["fleetdesk.get_yard", "fleetdesk.release_bay"])
+    builder("PUT", "/v1/routes", json=[*({"type": e, "agent": a, "case": "repair"} for e, a in ROUTES.items()),
+                                       {"type": "yard.bay.reading", "agent": "bay-monitor",
+                                        "when": "occupied == False", "state_key": "bay"}])
+
+    screen.post("/ui/sensor/A/occupied")
+    screen.post("/ui/sensor/A/empty")
+    run = until(lambda: pending(checker, "bay-monitor"))[0]
+    assert run["pending"]["calls"][0]["tool"] == "fleetdesk.release_bay"
+    assert len(pending(checker, "bay-monitor")) == 1, "a sensor reporting a vehicle wakes nobody"
+    assert state(screen)["yard"]["bays_free"] == 1, "nothing may change before a person approves"
+    checker("POST", f"/v1/runs/{run['id']}/approval", json={"approved": True})
+    until(lambda: state(screen)["yard"]["bays_free"] == 2)
+    server.should_exit = True
+
+
+def test_a_missing_part_is_ordered_over_mcp(demo):
+    screen, builder, checker, desk_url = demo
+    screen.post("/ui/reset")
+    spec = {"name": "partshub", "kind": "mcp", "base_url": f"{desk_url}/mcp/partshub",
+            "auth": {"type": "bearer"}, "operations": []}
+    builder("PUT", "/v1/connectors/partshub", json={"spec": spec, "secret": screen.get("/ui/api-key").text})
+    offered = builder("POST", "/v1/connectors/partshub/discover")
+    assert [(o["name"], o["read_only"]) for o in offered] == [("check_stock", True), ("order_part", False)]
+    saved = builder("PUT", "/v1/connectors/partshub", json={"spec": {**spec, "operations": offered}})
+    checker("POST", "/v1/connectors/partshub/publish", json={"version": saved["version"]})
+    agent(builder, checker, "parts-coordinator", "Get a part a repair needs",
+          "Check the supplier has it, then order it.", ["partshub.check_stock", "partshub.order_part"])
+    builder("PUT", "/v1/routes", json=[{"type": "parts.required", "agent": "parts-coordinator"}])
+
+    screen.post("/ui/quotes/Q-1004")
+    # Authorising the work is what reports that a part is needed. No route judges the quote here.
+    key = screen.get("/ui/api-key").text
+    httpx.post(f"{desk_url}/api/quotes/Q-1004/authorise", headers={"Authorization": f"Bearer {key}"}
+               ).raise_for_status()
+    run = until(lambda: pending(checker, "parts-coordinator"))[0]
+    assert run["pending"]["calls"][0]["tool"] == "partshub.order_part"
+    assert not state(screen)["part_orders"]
+    checker("POST", f"/v1/runs/{run['id']}/approval", json={"approved": True})
+    order = until(lambda: state(screen)["part_orders"])[0]
+    assert (order["quote_id"], order["part"], order["total"]) == ("Q-1004", "gearbox", 6400.0)
+
+
 def test_the_screen_and_the_apis_need_their_own_keys(demo):
     screen, *_ = demo
     base = str(screen.base_url)
@@ -504,3 +608,6 @@ def test_the_screen_and_the_apis_need_their_own_keys(demo):
                  "/ui/repair-history.csv"):
         assert httpx.get(f"{base}{path}").status_code == 401
     assert httpx.get(f"{base}/api/quotes/Q-1001", auth=("demo", PASSWORD)).status_code == 401
+    assert httpx.post(f"{base}/mcp/partshub", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+                      ).status_code == 401
+    assert httpx.post(f"{base}/ui/sensor/A/empty").status_code == 401

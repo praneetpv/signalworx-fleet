@@ -15,16 +15,17 @@ import logging
 import os
 import threading
 import uuid
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from .data import HIRE, REPAIR_DAYS, Book
+from . import partshub
+from .data import BAY_NAMES, HIRE, REPAIR_DAYS, Book
 from .history import as_csv
 
 log = logging.getLogger("fleetdesk")
@@ -75,6 +76,11 @@ class EventKey(BaseModel):
     key: str = Field(max_length=200)
 
 
+class Gateway(BaseModel):
+    url: str = Field(max_length=500)
+    key: str = Field(max_length=200)
+
+
 class Vehicle(BaseModel):
     vehicle_id: str
 
@@ -102,6 +108,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
     book = Book()
     # The sender's key SignalWorx gave this application. Typed in on screen, or set on the server.
     link = {"key": env.get("SIGNALWORX_EVENT_KEY") or ""}
+    # Where the yard's bay sensors send their readings: an IoT gateway's ingest address and key.
+    gateway = {"url": env.get("SENSOR_GATEWAY_URL") or "", "key": env.get("SENSOR_GATEWAY_KEY") or ""}
     app = FastAPI(title="FleetDesk", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.book = book
 
@@ -181,6 +189,9 @@ def create_app(settings: dict | None = None) -> FastAPI:
             quote.update(status="authorised", authorisation=f"AUTH-{quote_id}")
             book.note("SignalWorx", f"Authorised {quote_id}: {quote['work']}, {quote['amount']:,.0f}")
             emit("repair.authorised", quote_id, {"quote_id": quote_id})
+            if quote["parts_in_stock"] == "no":
+                emit("parts.required", quote_id,
+                     {"quote_id": quote_id, "vehicle_id": quote["vehicle_id"], "needed_for": quote["work"]})
             return {"quote_id": quote_id, "status": "authorised", "reference": quote["authorisation"]}
 
         return once(idempotency_key, act)
@@ -296,7 +307,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
             if not (yard["bays_free"] >= 1 if next_in_line else yard["available_today"] >= 1):
                 raise HTTPException(409, f"no bay is free; the earliest slot is {yard['earliest_slot']}")
             until = (date.today() + timedelta(days=body.expected_days)).isoformat()
-            book.bookings[body.quote_id] = {"vehicle_id": quote["vehicle_id"], "status": "booked", "until": until}
+            book.bookings[body.quote_id] = {"vehicle_id": quote["vehicle_id"], "status": "booked", "until": until,
+                                            "bay": book.free_bay()}
             quote["yard"] = "booked today"
             book.note("Yard", f"Bay booked for {quote['vehicle_id']} ({body.quote_id}), {body.expected_days} days")
             return {"quote_id": body.quote_id, "status": "booked", "vehicle_id": quote["vehicle_id"], "until": until}
@@ -323,6 +335,35 @@ def create_app(settings: dict | None = None) -> FastAPI:
             return {"quote_id": body.quote_id, "status": "waiting", "from": body.from_date}
 
         return once(idempotency_key, act)
+
+    def leave_bay(quote_id: str, booking: dict, said: str):
+        """A vehicle's time in its bay is over: record it, and say so if somebody is waiting."""
+        booking["status"] = "done"
+        if quote_id in book.quotes:
+            book.quotes[quote_id]["yard"] = "repaired"
+        book.note("Yard", said)
+        following = next((k for k, v in book.bookings.items() if v["status"] == "waiting"), None)
+        if following:
+            emit("yard.bay.freed", following, {"quote_id": following, "freed_by": booking["vehicle_id"]})
+
+    @app.post("/api/yard/bays/{bay}/release", dependencies=guarded, operation_id="release_bay",
+              summary="Record that the vehicle in a bay has left it, when the records have not caught up")
+    def release_bay(bay: str, idempotency_key: str = Header(default="")):
+        def act():
+            found = next(((k, v) for k, v in book.bookings.items()
+                          if v.get("bay") == bay and v["status"] == "in yard"), None)
+            if not found:
+                raise HTTPException(409, "the records show no vehicle in that bay")
+            quote_id, booking = found
+            leave_bay(quote_id, booking, f"{booking['vehicle_id']} has left bay {bay}")
+            return {"bay": bay, "status": "released", "vehicle_id": booking["vehicle_id"]}
+
+        return once(idempotency_key, act)
+
+    @app.post("/mcp/partshub", dependencies=guarded, include_in_schema=False)
+    def parts_supplier(message: dict):
+        reply = partshub.answer(book, message)
+        return Response(status_code=202) if reply is None else reply
 
     def claim_of(quote_id: str) -> dict:
         quote = quote_of(quote_id)
@@ -412,6 +453,7 @@ def create_app(settings: dict | None = None) -> FastAPI:
     @app.get("/ui/state", dependencies=shown)
     def state():
         return {**book.state(), "yard": book.yard(), "connected": bool(link["key"]),
+                "gateway": bool(gateway["url"] and gateway["key"]),
                 "studio": f"{platform}/studio/", "address": public}
 
     # What an administrator needs to connect these applications in the Studio.
@@ -442,6 +484,33 @@ def create_app(settings: dict | None = None) -> FastAPI:
     def event_key(body: EventKey):
         link["key"] = body.key.strip()
         return {"connected": bool(link["key"])}
+
+    @app.post("/ui/sensor-gateway", dependencies=shown)
+    def sensor_gateway(body: Gateway):
+        url = body.url.strip()
+        if url and not url.startswith("https://") and not (platform.startswith("http://") and url.startswith("http://")):
+            raise HTTPException(422, "the gateway address must start with https://")
+        gateway.update(url=url, key=body.key.strip())
+        return {"connected": bool(gateway["url"] and gateway["key"])}
+
+    @app.post("/ui/sensor/{bay}/{reading}", dependencies=shown)
+    def sensor(bay: str, reading: str):
+        """Stand in for the sensor in a bay: send its reading to the gateway, and nothing else."""
+        if bay not in BAY_NAMES or reading not in ("occupied", "empty"):
+            raise HTTPException(404, "no such sensor or reading")
+        if not (gateway["url"] and gateway["key"]):
+            raise HTTPException(409, "give FleetDesk the sensor gateway's address and key first, under Connection")
+        body = {"id": uuid.uuid4().hex, "device_id": f"bay-{bay}-sensor", "bay": bay,
+                "occupied": reading == "occupied", "taken_at": datetime.now(UTC).isoformat(timespec="seconds")}
+        try:
+            reply = httpx.post(gateway["url"], json=body, headers={"x-api-key": gateway["key"]}, timeout=30)
+        except (httpx.HTTPError, httpx.InvalidURL) as error:
+            raise HTTPException(502, "the sensor gateway could not be reached") from error
+        if reply.status_code >= 300:
+            raise HTTPException(502, f"the sensor gateway answered {reply.status_code}")
+        book.sensors[bay] = reading
+        book.note(f"Bay {bay} sensor", f"Reported the bay {reading}")
+        return {"sent": body}
 
     @app.post("/ui/quotes/{quote_id}", dependencies=shown)
     def submit_quote(quote_id: str):
@@ -482,13 +551,7 @@ def create_app(settings: dict | None = None) -> FastAPI:
             booking = book.bookings.get(quote_id)
             if not booking or booking["status"] != "in yard":
                 raise HTTPException(409, "that vehicle is not in the yard")
-            booking["status"] = "done"
-            if quote_id in book.quotes:
-                book.quotes[quote_id]["yard"] = "repaired"
-            book.note("Yard", f"{booking['vehicle_id']} is repaired; its bay is free")
-            following = next((k for k, v in book.bookings.items() if v["status"] == "waiting"), None)
-        if following:
-            emit("yard.bay.freed", following, {"quote_id": following, "freed_by": booking["vehicle_id"]})
+            leave_bay(quote_id, booking, f"{booking['vehicle_id']} is repaired; its bay is free")
         return booking
 
     @app.post("/ui/yard/{quote_id}/delayed", dependencies=shown)

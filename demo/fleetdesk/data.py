@@ -35,7 +35,15 @@ QUOTES = {
     "Q-1006": {"vehicle_id": "VH-103", "workshop": "Quick Stop Motors", "work": "brake pad replacement",
                "amount": 1450.0, "notes": "Pads worn."},
 }
-BAYS = 2
+BAY_NAMES = ("A", "B")
+BAYS = len(BAY_NAMES)
+# What the made-up parts supplier sells: how many it holds, the price of one and the days to deliver.
+PARTS = {
+    "gearbox": {"in_stock": 2, "price": 6400.0, "lead_days": 2},
+    "clutch": {"in_stock": 5, "price": 1900.0, "lead_days": 1},
+    "brake pad": {"in_stock": 40, "price": 180.0, "lead_days": 1},
+    "battery": {"in_stock": 12, "price": 210.0, "lead_days": 1},
+}
 REPAIR_DAYS = 2
 HIRE = {
     "light": {"option_id": "HIRE-UTE", "vehicle": "Utility, 3 days", "total": 340.0},
@@ -58,7 +66,12 @@ class Book:
             # The repair yard. One bay is already taken, so only one more vehicle fits today.
             today = date.today()
             self.bookings: dict[str, dict] = {"Q-0990": {
-                "vehicle_id": "VH-202", "status": "in yard", "until": (today + timedelta(days=2)).isoformat()}}
+                "vehicle_id": "VH-202", "status": "in yard", "bay": "A",
+                "until": (today + timedelta(days=2)).isoformat()}}
+            # The last thing each bay's sensor was made to report. The yard's records are kept apart.
+            self.sensors: dict[str, str] = {name: "" for name in BAY_NAMES}
+            self.stock = {name: item["in_stock"] for name, item in PARTS.items()}
+            self.part_orders: list[dict] = []
             self.roadside: dict[str, dict] = {}
             self.hires: dict[str, dict] = {}
             self.messages: list[dict] = []
@@ -71,6 +84,11 @@ class Book:
         with self.lock:
             self.activity.insert(0, {"at": datetime.now(UTC).isoformat(timespec="seconds"), "who": who, "text": text})
             del self.activity[100:]
+
+    def free_bay(self) -> str:
+        with self.lock:
+            taken = {v.get("bay") for v in self.bookings.values() if v["status"] in ("booked", "in yard")}
+            return next(name for name in BAY_NAMES if name not in taken)
 
     def yard(self) -> dict:
         with self.lock:
@@ -104,4 +122,5 @@ class Book:
         with self.lock:
             return copy.deepcopy({k: getattr(self, k) for k in (
                 "vehicles", "quotes", "bookings", "roadside", "hires", "messages",
-                "purchase_orders", "invoices", "activity")})
+                "purchase_orders", "invoices", "activity", "sensors",
+                "part_orders")})
