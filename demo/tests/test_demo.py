@@ -574,6 +574,33 @@ def test_a_bay_sensor_disagrees_with_the_records(demo):
     server.should_exit = True
 
 
+def test_a_booked_vehicle_seen_by_its_bay_sensor_has_arrived(demo):
+    screen, *_ = demo
+    screen.post("/ui/reset")
+    desk, key = str(screen.base_url).rstrip("/"), screen.get("/ui/gateway-api-key").text
+
+    def seen(bay, occupied, with_key=key):
+        return httpx.post(f"{desk}/iot/bay-readings", json={"bay": bay, "occupied": occupied},
+                          headers={"Authorization": f"Bearer {with_key}"})
+
+    # The yard's records expect a vehicle in bay B.
+    api = {"Authorization": f"Bearer {screen.get('/ui/api-key').text}"}
+    httpx.post(f"{desk}/api/quotes/Q-1001/authorise", headers=api).raise_for_status()
+    httpx.post(f"{desk}/insurer/claims", json={"quote_id": "Q-1001"}, headers=api).raise_for_status()
+    httpx.post(f"{desk}/insurer/claims/Q-1001/approve", headers=api).raise_for_status()
+    httpx.post(f"{desk}/api/yard/bookings", json={"quote_id": "Q-1001"}, headers=api).raise_for_status()
+
+    assert seen("B", True, "wrong").status_code == 401
+    assert seen("B", True, screen.get("/ui/api-key").text).status_code == 401  # each key has one use
+    assert httpx.get(f"{desk}/api/yard", headers={"Authorization": f"Bearer {key}"}).status_code == 401
+    assert seen("B", False).status_code == 200
+    assert quote(screen, "Q-1001")["yard"] == "booked today", "an empty bay changes no record"
+    assert seen("B", True).status_code == 200
+    assert quote(screen, "Q-1001")["yard"] == "in yard"
+    assert state(screen)["reported"]["B"] == "vehicle present"
+    assert seen("B", True).status_code == 200  # the same reading again does no harm
+
+
 def test_a_missing_part_is_ordered_over_mcp(demo):
     screen, builder, checker, desk_url = demo
     screen.post("/ui/reset")

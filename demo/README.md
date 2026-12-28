@@ -26,6 +26,7 @@ at the business's records and the company policy, and choose. Your rules say wha
 | Workshop sends the report | A quote that was sent back is judged again | As for any quote |
 | Assessor declines | Customer told; nothing goes to the yard | No |
 | Send message (any words) | Answered from the records; replacement arranged if needed | Replacement above 500 |
+| Bay sensor: Vehicle present | The gateway reports back to FleetDesk, and a booked vehicle is marked as arrived | No |
 | Bay sensor: Bay empty | The reading travels through the IoT gateway; if the records still show a vehicle, releasing the bay is proposed | Yes |
 | (a repair needing a part not in stock is authorised) | The supplier's stock is checked over MCP and an order proposed | Yes |
 
@@ -288,6 +289,26 @@ copy its key.
 
 5. In FleetDesk, under **Connection**, give the gateway's full ingest address
    (`https://<edgerelay address>/ingest/...`) and the ingest key, and **Save gateway**.
+
+6. To report back to FleetDesk: **Destinations**, **New destination**: name `fleetdesk`, mode
+   push, URL the address FleetDesk shows under **Connection** (`.../iot/bay-readings`), credentials
+   (with FleetDesk's **Copy the gateway's key**):
+
+```
+{"type": "bearer", "token": "PASTE THE GATEWAY'S KEY"}
+```
+
+7. **Routes**, **New route** from `bay-sensors` to `fleetdesk`, mapping:
+
+```
+{"fields": {"bay": "payload.bay", "occupied": "payload.occupied"}}
+```
+
+**A truck arrives.** When a repair has a bay booked (step 8), press that bay's **Vehicle present**.
+The reading goes to the gateway, which reports it to SignalWorx and back to FleetDesk. Within a few
+seconds the yard shows the vehicle **in yard**, and nobody pressed **Vehicle arrived**. No AI is
+involved: a fact a sensor reports needs no judgement. An empty bay is different, because releasing
+a vehicle's place is a decision:
 
 **In the meeting.** As `alex`, create the agent `bay-monitor` (purpose `Keep the yard's records
 true to what the bay sensors see`, tools `get_yard` and `release_bay`), test, submit; `priya`

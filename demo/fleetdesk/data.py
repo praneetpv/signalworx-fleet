@@ -70,6 +70,7 @@ class Book:
                 "until": (today + timedelta(days=2)).isoformat()}}
             # The last thing each bay's sensor was made to report. The yard's records are kept apart.
             self.sensors: dict[str, str] = {name: "" for name in BAY_NAMES}
+            self.reported: dict[str, str] = {name: "" for name in BAY_NAMES}  # what the gateway told us
             self.stock = {name: item["in_stock"] for name, item in PARTS.items()}
             self.part_orders: list[dict] = []
             self.roadside: dict[str, dict] = {}
@@ -123,4 +124,4 @@ class Book:
             return copy.deepcopy({k: getattr(self, k) for k in (
                 "vehicles", "quotes", "bookings", "roadside", "hires", "messages",
                 "purchase_orders", "invoices", "activity", "sensors",
-                "part_orders")})
+                "reported", "part_orders")})

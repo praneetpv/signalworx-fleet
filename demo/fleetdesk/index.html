@@ -68,6 +68,8 @@
       <input id="gateway-url" autocomplete="off" aria-label="Gateway ingest address" placeholder="https://…/ingest/…">
       <input id="gateway-key" type="password" autocomplete="off" aria-label="Gateway key" placeholder="paste the key">
       <button id="save-gateway">Save gateway</button></p>
+    <p>For the gateway to report back here: address <code id="readings"></code>
+      <button class="plain" data-copy="/ui/gateway-api-key">Copy the gateway's key</button></p>
     <p id="copied"></p>
   </details>
   <h2>Things that happen in the business</h2>
@@ -106,8 +108,8 @@
   <table><thead><tr><th>Bay</th><th>Vehicle</th><th>Quote</th><th>Records say</th><th>Yard staff</th></tr></thead><tbody id="yard"></tbody></table>
 
   <h2>Bay sensors (simulated)</h2>
-  <p>These buttons stand in for the sensor fitted in each bay. They send a reading to the IoT gateway and change nothing in the records above.</p>
-  <table><thead><tr><th>Sensor</th><th>Last reading sent</th><th>Make the sensor report</th></tr></thead><tbody id="sensors"></tbody></table>
+  <p>These buttons stand in for the sensor fitted in each bay. They send a reading to the IoT gateway only. When the gateway reports back that a booked vehicle is present, it is marked as arrived.</p>
+  <table><thead><tr><th>Sensor</th><th>Last reading sent</th><th>Gateway reports back</th><th>Make the sensor report</th></tr></thead><tbody id="sensors"></tbody></table>
 
   <h2>Workshop quotes</h2>
   <table><thead><tr><th>Quote</th><th>Vehicle</th><th>Work</th><th>Amount</th><th>Authorisation</th><th>Insurance (InsureCo)</th><th>Yard</th></tr></thead><tbody id="quotes"></tbody></table>
@@ -156,7 +158,9 @@ async function refresh() {
   $("bays").textContent = `${s.yard.bays_free} of ${s.yard.bays_total} bays free, earliest slot ${s.yard.earliest_slot}`;
   $("gateway").textContent = s.gateway ? "gateway saved" : "not connected"; $("gateway").className = "pill " + (s.gateway ? "ready" : "");
   $("mcp").textContent = s.address + "/mcp/partshub";
-  rows("sensors", Object.entries(s.sensors).map(([bay, reading]) => [`Bay ${bay}`, reading ? `bay ${reading}` : "nothing yet",
+  $("readings").textContent = s.address + "/iot/bay-readings";
+  rows("sensors", Object.entries(s.sensors).map(([bay, reading]) => [`Bay ${bay}`, reading ? (reading === "occupied" ? "vehicle present" : "bay empty") : "nothing yet",
+    s.reported[bay] ? {pill: s.reported[bay]} : "nothing yet",
     {buttons: [["Vehicle present", `/ui/sensor/${bay}/occupied`], ["Bay empty", `/ui/sensor/${bay}/empty`]]}]), "No sensors");
   rows("parts", s.part_orders.map((o) => [o.order, o.quote_id, `${o.quantity} × ${o.part}`, o.total.toLocaleString(), `${o.lead_days} days`]), "Nothing ordered");
   rows("yard", [...s.yard.holding_a_bay, ...s.yard.waiting].map((b) => [b.bay || "—", b.vehicle_id, b.quote_id,

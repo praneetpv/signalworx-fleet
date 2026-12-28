@@ -81,6 +81,11 @@ class Gateway(BaseModel):
     key: str = Field(max_length=200)
 
 
+class BayReading(BaseModel):
+    bay: str
+    occupied: bool
+
+
 class Vehicle(BaseModel):
     vehicle_id: str
 
@@ -112,6 +117,8 @@ def create_app(settings: dict | None = None) -> FastAPI:
     gateway = {"url": env.get("SENSOR_GATEWAY_URL") or "", "key": env.get("SENSOR_GATEWAY_KEY") or ""}
     app = FastAPI(title="FleetDesk", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.book = book
+    # The IoT gateway's own key: it can report what the sensors see and nothing else.
+    gateway_api_key = hmac.new(password.encode(), b"fleetdesk-gateway", hashlib.sha256).hexdigest()
 
     # ---- the applications' APIs, which SignalWorx calls ----
 
@@ -360,6 +367,30 @@ def create_app(settings: dict | None = None) -> FastAPI:
 
         return once(idempotency_key, act)
 
+    def from_the_gateway(authorization: str = Header(default="")):
+        if not hmac.compare_digest(authorization.encode(), f"Bearer {gateway_api_key}".encode()):
+            raise HTTPException(401, "invalid key")
+
+    @app.post("/iot/bay-readings", dependencies=[Depends(from_the_gateway)], include_in_schema=False)
+    def bay_reading(body: BayReading):
+        """The gateway passes on what a bay's sensor saw. A vehicle that was expected has arrived.
+
+        An empty bay changes no record here: a vehicle is only released by the yard staff, or by
+        SignalWorx with a person's approval.
+        """
+        if body.bay not in BAY_NAMES:
+            raise HTTPException(404, "no such bay")
+        with book.lock:
+            book.reported[body.bay] = "vehicle present" if body.occupied else "bay empty"
+            expected = next(((k, v) for k, v in book.bookings.items()
+                             if v.get("bay") == body.bay and v["status"] == "booked"), None)
+            if body.occupied and expected:
+                quote_id, booking = expected
+                booking["status"] = "in yard"
+                book.quotes[quote_id]["yard"] = "in yard"
+                book.note("Yard", f"{booking['vehicle_id']} has arrived in bay {body.bay}, seen by its sensor")
+        return {"bay": body.bay, "reported": book.reported[body.bay]}
+
     @app.post("/mcp/partshub", dependencies=guarded, include_in_schema=False)
     def parts_supplier(message: dict):
         reply = partshub.answer(book, message)
@@ -461,6 +492,10 @@ def create_app(settings: dict | None = None) -> FastAPI:
     @app.get("/ui/api-key", dependencies=shown, response_class=PlainTextResponse)
     def show_api_key():
         return api_key
+
+    @app.get("/ui/gateway-api-key", dependencies=shown, response_class=PlainTextResponse)
+    def show_gateway_api_key():
+        return gateway_api_key
 
     @app.get("/ui/openapi/{system_name}", dependencies=shown)
     def description(system_name: str):
