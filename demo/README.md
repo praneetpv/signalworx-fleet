@@ -11,6 +11,7 @@ You need two browser windows, or one normal and one private, so two people can b
 |---|---|
 | Studio | https://signalworx-production.up.railway.app/studio/ |
 | FleetDesk | https://fleetdesk-production-9e0a7dbf.up.railway.app (user `demo`, password: the `DEMO_PASSWORD` variable of the `fleetdesk` service) |
+| EdgeRelay (the IoT gateway) | https://edgerelay-production.up.railway.app (sign in with the `ADMIN_TOKEN` variable of the `edgerelay` service) |
 
 You press buttons in FleetDesk as the workshop, the insurer, the yard staff or the customer.
 SignalWorx decides what to do. Nothing is played back: your configured models read the event, look
