@@ -349,6 +349,24 @@ authorisation. A second card asks to approve the order, with the part and quanti
 order appears in FleetDesk under PartsHub. No rule was written for ordering, so a person is always
 asked. Open **Cases**, `repair: Q-1004`, to show the MCP calls beside the others.
 
+## 17. Optional: train with an outside method
+
+This shows that the customer can bring their own method and still keep the platform's checks. Use it
+after `repair_days` has been trained in step 2 of the set-up. It needs a second pair of roles:
+`connector-admin` to add and `connector-publisher` to switch on.
+
+1. As the person with `connector-admin`, open **Trained models** and go to **Model services**. Add
+   name `lightgbm`, address `https://lightgbm-service-production.up.railway.app`, the token (the
+   `MODEL_SERVICE_TOKEN` variable of `lightgbm-service` in Railway) and region `singapore`.
+2. As a second person with `connector-publisher`, press **Test**, then **Switch on**.
+3. Open `repair_days`, train a new version and choose **Method**, **Model service: lightgbm**.
+4. Show the comparison: the outside method beside the built-in ones, all judged on rows held back.
+   Say so plainly if a built-in one does better.
+5. Publish the new version only if the report supports it.
+
+The service has been deployed and passes its health check. Training from the live Studio against it
+has not been tried: run this once before showing it.
+
 ## Change it in front of them
 
 Everything the agents and rules go by is a file the customer can open, edit and load again. Download
