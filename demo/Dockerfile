@@ -4,5 +4,6 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt && useradd --system --uid 10001 app
 COPY fleetdesk ./fleetdesk
+COPY reporting ./reporting
 USER 10001
 CMD ["sh", "-c", "exec uvicorn --factory fleetdesk.app:create_app --host 0.0.0.0 --port ${PORT:-8000}"]

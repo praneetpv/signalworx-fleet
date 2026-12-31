@@ -402,3 +402,20 @@ values above, against a scripted model. It never configures anything a customer 
 ```bash
 pytest tests
 ```
+
+## Reporting data (optional)
+
+`reporting/seed.py` fills a PostgreSQL database with about 18 months of made-up repairs, spare part
+purchases, deliveries, ratings, breakdowns and yard use, for a reporting tool to chart. Give it a
+database of its own.
+
+| Variable | What it is |
+|---|---|
+| `REPORTING_ADMIN_URL` | connection string that may create tables and logins |
+| `REPORTING_READER_PASSWORD` | if set, creates or updates the read-only login `reporting_reader` |
+
+```bash
+python -m reporting.seed
+```
+
+It does nothing if the data is already there; add `--reset` to rebuild it with dates ending today.
